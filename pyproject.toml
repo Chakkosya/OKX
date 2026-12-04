@@ -1,0 +1,20 @@
+[project]
+name = "okx-quant"
+version = "0.1.0"
+description = "OKX demo and deterministic paper grid trading"
+requires-python = ">=3.12"
+dependencies = [
+    "fastapi>=0.115,<1",
+    "httpx>=0.28,<1",
+    "pydantic-settings>=2.8,<3",
+    "uvicorn>=0.34,<1",
+    "websockets>=14,<17",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8,<10"]
+modal = ["modal>=0.70"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
