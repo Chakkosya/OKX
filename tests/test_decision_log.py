@@ -48,6 +48,7 @@ def test_failed_refresh_records_stage_and_does_not_place(trader, monkeypatch):
     result = trader.post("/api/ai/analyze", json={})
     assert result.status_code == 200 and result.json()["downgraded"]
     assert "刷新行情" in result.json()["summary"] and "private-upstream-body" not in result.text
+    assert "unavailable:" in result.json()["failure_at"]
     assert trader.get("/api/ai/logs?kind=errors").json()["items"][0]["audit_id"] == result.json()["audit_id"]
     assert not trader.app.state.trading.active
 
@@ -170,3 +171,16 @@ def test_browser_modal_login_and_remote_credentials(trader, settings, monkeypatc
     assert remote_map("demo","replay_trade_plan_history",[1],IntegrationStore(settings).modal_credentials()) == [1]
     assert not trader.post(root+"disconnect").json()["logged_in"]
     assert trader.post(root+"token",json={"token_id":"ak-id","token_secret":secret}).json()["logged_in"]
+
+
+def test_scheduled_scan_failure_keeps_duration_and_location(trader):
+    service = trader.app.state.ai_trader
+    try:
+        raise TypeError("private-upstream-body")
+    except TypeError as exc:
+        service.scan_failure(exc, monotonic() - 22)
+    response = trader.get("/api/ai/logs?kind=errors")
+    row = response.json()["items"][0]
+    assert row["source"] == "automatic" and row["model_called"] is False
+    assert row["latency_ms"] >= 22000 and "private-upstream-body" not in response.text
+    assert "test_scheduled_scan_failure_keeps_duration_and_location:" in row["failure_at"]

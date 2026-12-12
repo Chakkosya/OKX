@@ -1,5 +1,5 @@
 import '@testing-library/jest-dom/vitest'
-import { cleanup, render, screen, waitFor } from '@testing-library/react'
+import { act, cleanup, render, screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { afterEach, expect, it, vi } from 'vitest'
 import { Dashboard } from './Dashboard'
@@ -13,7 +13,13 @@ const budget = { instrument, leverage:2,direction:'long',contracts:'10',margin_u
   net_rr:'1.8',liquidation_price:'50' }
 
 function setup(data: Record<string,unknown>={}) {
-  vi.stubGlobal('WebSocket',class {close(){} })
+  let emit: (kind?:'quote'|'update')=>void = ()=>{}
+  vi.stubGlobal('WebSocket',class {
+    readyState=1
+    onmessage?: (e:{data:string})=>void
+    constructor() { emit = (type='quote')=>this.onmessage?.({data:JSON.stringify({type})}) }
+    close(){}
+  })
   const db: Record<string,unknown> = {
     '/ai/monitor':null, '/control/status':{control:'RUNNING'}, '/account':{...account}, '/journal':{curve:[{timestamp:1,equity:'20000'}],trades:[]}, '/ai/plans':[], '/ai/history':[],
     '/integrations':{active_mode:'paper',okx:{demo:slot,live:slot},ai:{provider:'openai_compatible',model:'',base_url:'',
@@ -22,8 +28,10 @@ function setup(data: Record<string,unknown>={}) {
     '/integrations/ai/agy-status':{session:{state:'idle'}},
     '/control/breakeven':{results:[{instrument,detail:'已保本保护'}]}, ...data,
   }
+  const reads:string[] = []
   const calls: [string,Record<string,unknown>][] = []
   const api = (async (path: string, options?: RequestInit) => {
+    if (!options) reads.push(path)
     if (options) calls.push([path,JSON.parse(String(options.body || '{}'))])
     if (path === '/control/stop-and-close') db['/account'] = {...account,control:'STOP_CLOSING'}
     if (path === '/integrations/ai/test') return {ok:false,detail:'OpenAI HTTP 429 · 额度不足'}
@@ -32,10 +40,10 @@ function setup(data: Record<string,unknown>={}) {
     return db[path] ?? {}
   }) as Api
   render(<Dashboard api={api} logout={async()=>{}}/>)
-  return {calls,user:userEvent.setup()}
+  return {calls,reads,db,emit,user:userEvent.setup()}
 }
 
-afterEach(() => {cleanup(); vi.unstubAllGlobals(); vi.restoreAllMocks()})
+afterEach(() => {cleanup(); vi.useRealTimers(); vi.unstubAllGlobals(); vi.restoreAllMocks()})
 
 it('renders automatic custody, scans without chat and omits manual and grid controls',async () => {
   const {user,calls} = setup()
@@ -224,4 +232,124 @@ it('opens automatic logs and shows score gaps, news, execution and actual result
   await user.click(await screen.findByText('趋势延续'))
   expect(screen.getByText(/第一档止盈成交/)).toBeVisible()
   expect(screen.getByText(/实际净损益/)).toBeVisible()
+})
+
+it('coalesces quote bursts without reading logs and retains changes during a slow request',async()=>{
+  vi.useFakeTimers()
+  const {reads,db,emit} = setup()
+  await act(async()=>{})
+  reads.length=0
+  let resolve!: (a:typeof account)=>void
+  db['/account'] = new Promise<typeof account>(done=>{resolve=done})
+  for (let i=0;i<1000;i++) emit()
+  await act(()=>vi.advanceTimersByTimeAsync(1000))
+  expect(reads).toEqual(['/account'])
+  emit('update')
+  for (let i=0;i<1000;i++) emit()
+  await act(()=>vi.advanceTimersByTimeAsync(3000))
+  expect(reads).toEqual(['/account'])
+  db['/account'] = {...account,net_equity_usdt:'22000'}
+  await act(async()=>{resolve(account)})
+  await act(()=>vi.advanceTimersByTimeAsync(1000))
+  expect(reads.filter(p=>p==='/account')).toHaveLength(2)
+  expect(reads.filter(p=>p==='/journal')).toHaveLength(1)
+  expect(reads.filter(p=>p==='/ai/history')).toHaveLength(1)
+  expect(screen.getByText('22,000')).toBeVisible()
+  reads.length=0
+  for (let j=0;j<5;j++) {
+    for (let i=0;i<250;i++) emit()
+    await act(()=>vi.advanceTimersByTimeAsync(1000))
+  }
+  expect(reads).toEqual(Array(5).fill('/account'))
+  await act(()=>vi.advanceTimersByTimeAsync(10000))
+  expect(reads.filter(p=>p==='/journal')).toHaveLength(1)
+})
+
+it('tests an OKX draft, keeps the AI draft across OKX saves and warns before leaving',async()=>{
+  const {user,calls} = setup({'/integrations/okx/test':{ok:true,latency_ms:9,cash_usdt:12}})
+  const confirm = vi.spyOn(window,'confirm').mockReturnValue(false)
+  await user.click(screen.getByText('接入与风控设置'))
+  await user.type(await screen.findByLabelText('策略提示词'),'保持趋势')
+  await user.type(screen.getByLabelText('模拟盘 API Key'),'demo')
+  await user.type(screen.getByLabelText('模拟盘 API Secret'),'pass')
+  await user.type(screen.getByLabelText('模拟盘 Passphrase'),'phrase')
+  await user.click(screen.getByText('测试模拟盘连接'))
+  expect(calls).toEqual([['/integrations/okx/test',{target:'demo',api_key:'demo',api_secret:'pass',passphrase:'phrase'}]])
+  expect(await screen.findByText('OKX 模拟盘连接正常')).toBeVisible()
+  await user.click(screen.getByText('保存模拟盘密钥'))
+  expect(screen.getByLabelText('策略提示词')).toHaveValue('保持趋势')
+  await user.click(screen.getByText('收益与 AI 托管'))
+  expect(confirm).toHaveBeenCalledTimes(1)
+  expect(screen.getByLabelText('策略提示词')).toHaveValue('保持趋势')
+  await user.click(screen.getByText('保存 AI 配置'))
+  await user.click(screen.getByText('收益与 AI 托管'))
+  expect(confirm).toHaveBeenCalledTimes(1)
+  expect(await screen.findByText('当前空仓观望')).toBeVisible()
+})
+
+it('tests saved channels, reports partial failure and clears one webhook without resending masks',async()=>{
+  const {user,calls} = setup({
+    '/v1/intel/config':{notifications:{enabled:true,notify_on_open:true,notify_on_close:true,notify_on_error:false,
+      feishu_webhook_url:'***1234',generic_webhook_url:'***5678'}},
+    '/v1/intel/notify/test':{results:[{channel:'feishu',ok:false,detail:'渠道拒绝消息'},{channel:'generic',ok:true,detail:'发送成功'}]},
+  })
+  await user.click(screen.getByText('接入与风控设置'))
+  const send = await screen.findByText('发送测试通知')
+  await user.click(send)
+  expect(await screen.findByRole('alert')).toHaveTextContent('飞书 · 渠道拒绝消息')
+  expect(screen.getByRole('alert')).toHaveTextContent('通用 Webhook · 发送成功')
+  await user.click(screen.getByRole('button',{name:'清空飞书 Webhook'}))
+  await user.click(screen.getByLabelText('开仓'))
+  await user.click(screen.getByLabelText('异常'))
+  expect(send).toBeDisabled()
+  await user.click(screen.getByText('保存通知设置'))
+  expect(calls[1]).toEqual(['/v1/intel/config',{notifications:{clear_feishu:true,notify_on_open:false,notify_on_error:true}}])
+  expect(send).toBeEnabled()
+})
+
+it('saves independent time limits for reasoning, pressure tests and strict voting',async()=>{
+  const {user,calls} = setup()
+  await user.click(screen.getByText('接入与风控设置'))
+  await user.click(await screen.findByText('添加备用模型'))
+  await user.type(screen.getByLabelText('备用模型名'),'backup')
+  await user.click(screen.getByText(/严格 ·/))
+  await user.click(screen.getByText('添加评审模型'))
+  await user.click(screen.getByText('添加评审模型'))
+  const fill = async(label:string,value:string)=>{
+    const input = screen.getByLabelText(label)
+    await user.clear(input)
+    await user.type(input,value)
+  }
+  await fill('主模型单次超时（秒）','240')
+  await fill('备用单次超时（秒）','100')
+  await fill('评审 1 单次超时（秒）','60')
+  await fill('评审 2 单次超时（秒）','120')
+  await fill('压测或回放单次超时（秒）','25')
+  expect(screen.getByText(/选币上限 1670 秒/)).toBeVisible()
+  await fill('整轮超时（秒，0 为自动）','320')
+  await user.click(screen.getByText('保存 AI 配置'))
+  expect(calls[0][1]).toMatchObject({timeout_seconds:240,tool_timeout_seconds:25,decision_timeout_seconds:320,
+    backup:{timeout_seconds:100},voters:[{timeout_seconds:60},{timeout_seconds:120}]})
+})
+
+it('shows readiness and market risk on the console and requests a market-only scan',async()=>{
+  const {user,calls} = setup({
+    '/account':{...account,auto:false,ai_execution_mode:'auto',risk:{max_concurrent_plans:2,max_portfolio_risk_pct:'4'}},
+    '/ai/monitor':{models:[{model:'A',role:'主模型'}],candidates:[],wake:{},universe:2,
+      setup:{mode:'paper',channel_configured:true,ai_configured:true,auto_wake:false,channels:['telegram'],notifications_enabled:true,trading_alerts:true},
+      market:{fresh:true,selection:{threshold:.62},macro:{next_event:{title:'CPI',timestamp:new Date(Date.now()+3600000).toISOString()}},
+        stablecoins:{max_deviation_pct:.32,threshold_pct:.5},ranking:[{symbol:instrument,calibrated_confidence:.61,filter_note_zh:'低于入选门槛'}]}},
+    '/ai/market/refresh':{fresh:true}
+  })
+  expect(await screen.findByText('主模型 待测试')).toBeVisible()
+  expect(screen.getByText('事件自动唤醒已关闭')).toBeVisible()
+  expect(screen.getByText(/Telegram 已配置/)).toBeVisible()
+  expect(screen.getByText(/0.32%/)).toBeVisible()
+  expect(screen.getByText(/CPI ·/)).toBeVisible()
+  expect(screen.getByRole('link',{name:/市场情报/})).toHaveAttribute('href','/intel.html')
+  await user.click(screen.getByText(/观察池排名/))
+  expect(screen.getByText('低于入选门槛')).toBeVisible()
+  await user.click(screen.getByText('仅刷新行情情报'))
+  expect(await screen.findByText('行情情报已更新')).toBeVisible()
+  expect(calls).toEqual([['/ai/market/refresh',{}]])
 })

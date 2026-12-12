@@ -13,11 +13,11 @@ export function CustodyMonitor({data:m, account, decisions, plans}:{data?: Monit
   const used = equity > 0 ? Number(m.reserved_usdt) * 100 / equity : 0
   const failed = m.models.filter(model => model.error)
   const active = plans.filter(p => ['PENDING_APPROVAL','ARMED','ACTIVE','PARTIAL_TP'].includes(p.status))
-  const next = m.busy ? '正在评估' : !account.auto ? '自动唤醒未运行' :
+  const next = m.busy ? '正在评估' : !account.auto ? '' :
     m.wake.retry_at ? '故障重试 · '+time(m.wake.retry_at) :
     active.length >= account.risk.max_concurrent_plans ? '等待剧本空位' :
     m.wake.pending?.length ? '待评估 · '+m.wake.pending.join('、') :
-    m.gate?.halt_reasons?.length ? m.gate.halt_reasons.join('、') : '等待新候选、灯色切换、关键价位、放量或冷却结束'
+    m.gate?.halt_reasons?.length ? '等待风险闸门放行' : '等待新候选、灯色切换、关键价位、放量或冷却结束'
   return <div className="custody">
     <div className="pulse">
       <div><small>全市场扫描</small><strong>{m.scanned || '—'} <small>个合约</small></strong></div>
@@ -37,7 +37,7 @@ export function CustodyMonitor({data:m, account, decisions, plans}:{data?: Monit
     </p>}
     {!m.candidates.length && m.filtered && Object.keys(m.filtered).length > 0 &&
       <p>本轮无精选 · {Object.entries(m.filtered).map(([reason,count]) => count+' 个'+reason).join('，')}</p>}
-    <p className="muted">{next}</p>
+    {next && <p className="muted">{next}</p>}
     <details><summary>运行日志与模型健康</summary>
       <div className="monitor-grid">
         <div className="inset"><h3>模型调用</h3>

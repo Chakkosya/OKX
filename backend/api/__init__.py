@@ -12,7 +12,7 @@ from backend.integrations.ai_engine import AiEngine, validate_openai_base_url
 from backend.integrations.ai_trader import AiTraderService, DEFAULT_STRATEGY_PROMPT
 from backend.integrations.store import AiConfig, IntegrationStore, ReasoningEffort, is_blank_or_masked
 from backend.integrations.ai_engine import resolve_agy_binary
-from backend.okx.models import Money, Order
+from backend.okx.models import Money, Order, TradingError
 from backend.risk import RiskPatch
 from backend.strategy.backtest import BacktestRequest, Comparison, compare
 from backend.trading import TradingService
@@ -44,7 +44,7 @@ class OkxIntegrationsPatch(BaseModel):
     clear_live: bool = False
 
 
-class OkxTestRequest(BaseModel):
+class OkxTestRequest(OkxSlotPatch):
     target: Literal["demo", "live"]
 
 
@@ -61,7 +61,7 @@ class VoterPatch(BaseModel):
     base_url: str = ""
     api_key: SecretStr | None = None
     agy_binary_path: str = "agy"
-    timeout_seconds: int = Field(30, ge=5, le=180)
+    timeout_seconds: int = Field(30, ge=5, le=600)
     saved_index: int | None = Field(None, ge=0)
 
 
@@ -73,7 +73,9 @@ class AiIntegrationsPatch(BaseModel):
     api_key: SecretStr | None = None
     clear_api_key: bool = False
     agy_binary_path: str | None = None
-    timeout_seconds: int | None = Field(default=None, ge=5, le=180)
+    timeout_seconds: int | None = Field(default=None, ge=5, le=600)
+    decision_timeout_seconds: int | None = Field(None, ge=0, le=7200)
+    tool_timeout_seconds: int | None = Field(None, ge=5, le=300)
     execution_mode: Literal["advisory", "auto"] | None = None
     allow_live_auto: bool | None = None
     ai_risk_gate_enabled: bool | None = None
@@ -228,7 +230,6 @@ async def patch_okx_integrations(
 ):
     if (service.mode == "okx_demo" and (body.demo or body.clear_demo)
             or service.mode == "okx_live" and (body.live or body.clear_live)):
-        from backend.okx.models import TradingError
         raise TradingError("请切换到其他通道再修改正在使用的凭证")
     store.update_okx(
         demo=_slot_dict(body.demo),
@@ -245,7 +246,7 @@ async def test_okx_integration(
     body: OkxTestRequest,
     service: TradingService = Depends(trading),
 ):
-    return await service.test_okx_connection(body.target)
+    return await service.test_okx_connection(body.target, _slot_dict(body))
 
 
 @protected.post("/integrations/okx/mode")
@@ -264,10 +265,10 @@ async def switch_okx_mode(
 @protected.patch("/integrations/ai")
 async def patch_ai_integrations(
     body: AiIntegrationsPatch,
+    trader: AiTraderService = Depends(ai_trader_dep),
     store: IntegrationStore = Depends(integration_store),
     service: TradingService = Depends(trading),
 ):
-    service.generation += 1
     target_provider = body.provider or store.state.ai.provider
     validated_base_url = body.base_url
     if body.base_url is not None and body.base_url.strip():
@@ -282,7 +283,10 @@ async def patch_ai_integrations(
         if body.confidence_threshold != intel.store.config().min_confidence_threshold:
             await intel.update_config({"min_confidence_threshold": body.confidence_threshold, "preset": "custom"})
             service.raw = await service.context()
+    state = store.state
+    previous_keys = {trader.model_key(c): c.api_key for c in (state.ai, state.backup, *state.voters) if c}
     store.update_ai(
+        decision_timeout_seconds=body.decision_timeout_seconds, tool_timeout_seconds=body.tool_timeout_seconds,
         backup=backup,
         clear_backup=body.clear_backup, review_mode=body.review_mode, modal_budget_usd=body.modal_budget_usd,
         voters=voters, auto_wake=body.auto_wake, voting=body.voting, modal_enabled=body.modal_enabled,
@@ -298,6 +302,10 @@ async def patch_ai_integrations(
         allow_live_auto=body.allow_live_auto,
         ai_risk_gate_enabled=body.ai_risk_gate_enabled,
     )
+    service.generation += 1
+    for config in (state.ai, state.backup, *state.voters):
+        if config and previous_keys.get(trader.model_key(config)) != config.api_key:
+            trader.health.pop(trader.model_key(config), None)
     if service.runtime:
         service.runtime.scan_requested.set()
     service.changed()
@@ -432,6 +440,21 @@ async def monitor(trader: AiTraderService = Depends(ai_trader_dep)):
     return trader.monitor()
 
 
+@protected.post("/ai/market/refresh")
+async def refresh_market(service: TradingService = Depends(trading)):
+    if not service.settings.ai_context_url:
+        try:
+            async with asyncio.timeout(120):
+                await service.runtime.intel.refresh()
+        except TimeoutError:
+            raise TradingError("行情刷新超时（上限 120 秒）", 504) from None
+        except OSError:
+            raise TradingError("行情刷新失败，请检查网络和数据目录权限", 502) from None
+    service.raw = await service.context()
+    service.changed()
+    return {"timestamp": service.raw.get("timestamp"), "fresh": bool(service.raw.get("data_freshness_ok"))}
+
+
 @protected.get("/control/status")
 async def control_status(service: TradingService = Depends(trading)):
     return {"mode": service.mode, "control": service.engine.control, "warning": service.last_error,
@@ -537,7 +560,8 @@ async def websocket(connection: WebSocket):
         while auth.authorized(connection):
             revision = trading_service.revision
             if revision != previous:
-                await connection.send_json({"type": "update", "revision": revision})
+                kind = "update" if trading_service.details_revision > previous else "quote"
+                await connection.send_json({"type": kind, "revision": revision})
                 previous = revision
             try:
                 message = await asyncio.wait_for(connection.receive(), timeout=1)

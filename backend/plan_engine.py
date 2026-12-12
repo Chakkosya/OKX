@@ -93,7 +93,9 @@ class TradePlanEngine:
         record.update(proposal_id=row["plan_id"], budget_preview=budget, auto_executed=auto,
                       status="armed" if auto else "pending")
         self.save()
-        self.t.alert(f"{s} 剧本{row['status']}，最大预算亏损 {budget['max_loss_usdt']} USDT")
+        status = "已启动入场监控" if auto else "待审批"
+        self.t.alert(f"{s} 剧本{status}，最大预算亏损 {budget['max_loss_usdt']} USDT",
+                     "position" if auto else "approval")
 
     async def approve(self, plan_id, raw):
         p = self.find(plan_id)
@@ -146,7 +148,7 @@ class TradePlanEngine:
             self.t.trades.append(row)
             self.t.risk.record_exit(reason in ("hard_stop_loss", "liquidation"), now)
             self.journal.observe(self.t.account.equity, force=True)
-            self.t.alert(f"{s} 离场 {reason}，净损益 {row['net_pnl_usdt'] or '待结算'} USDT")
+            self.t.alert(f"{s} 离场 {reason}，净损益 {row['net_pnl_usdt'] or '待结算'} USDT", "close")
         self.save()
 
     @staticmethod
@@ -207,7 +209,7 @@ class TradePlanEngine:
         if plan:
             self.cancel_legs(plan)
         await self.protect(pos, target, plan, breakeven=True)
-        self.t.alert(f"{pos.instrument} 止损移至 {target}")
+        self.t.alert(f"{pos.instrument} 止损移至 {target}", "position")
         return "已保本保护"
 
     async def breakeven(self, symbol=None):
@@ -288,7 +290,7 @@ class TradePlanEngine:
                 remaining = self.t.account.positions.get(s)
                 if remaining:
                     await self.protect(remaining, D(p["stop"]), p, breakeven=p.get("breakeven_protected", False))
-        self.t.alert(f"{s} 持仓复评 · {decision.action}")
+        self.t.alert(f"{s} 持仓复评 · {decision.action}", "position")
         self.save()
 
     async def exit_one(self, instrument):
@@ -330,7 +332,7 @@ class TradePlanEngine:
             self.state.update(control="STOPPED", protected={}, exits={})
             self.t.cancel_pending = False
             self.t.last_error = ""
-            self.t.alert("所有合约持仓和挂单已清零，托管已停机")
+            self.t.alert("所有合约持仓和挂单已清零，托管已停机", "position")
             self.save()
         except NETWORK:
             self.t.last_error = "全平尚未确认，自动重试中"
@@ -381,9 +383,9 @@ class TradePlanEngine:
                 p["tp1_filled"] = str(filled)
                 if filled >= D(p.get("tp1_target", order.size)):
                     p.update(status="PARTIAL_TP", move_pending=p["post_entry_triggers"]["move_sl_to_breakeven"])
-                    self.t.alert(f"{s} 已完成第一止盈")
+                    self.t.alert(f"{s} 已完成第一止盈", "close")
                 else:
-                    self.t.alert(f"{s} 第一止盈部分成交 {filled} 张")
+                    self.t.alert(f"{s} 第一止盈部分成交 {filled} 张", "close")
             if order.filled_size:
                 label = {"entry": "入场", "tp1": "第一档止盈", "review_reduce": "复评减仓", "exit": "退出"}[pending["kind"]]
                 self.event(p, f"{label}成交 {order.filled_size} 张" + (f"，均价 {order.average_price}" if order.average_price else ""))
@@ -459,7 +461,7 @@ class TradePlanEngine:
             except RiskViolation as exc:
                 self.cancel_legs(p)
                 p["cancel_reason"] = str(exc)
-                self.t.alert(f"{s} 撤销剩余入场 · {exc}")
+                self.t.alert(f"{s} 撤销剩余入场 · {exc}", "position")
                 self.save()
                 return
             for previous, updated in zip(p["legs"], fresh["entries"]):
@@ -491,7 +493,7 @@ class TradePlanEngine:
         p.update(status="ACTIVE", position_id=pos.position_id, entry_price=str(pos.entry_price))
         if not p.get("opened"):
             p.update(opened=time.time(), best=str(pos.entry_price))
-            self.t.alert(f"{pos.instrument} 已入场，{pos.side} {pos.contracts} 张")
+            self.t.alert(f"{pos.instrument} 已入场，{pos.side} {pos.contracts} 张", "open")
         self.save()
 
     @staticmethod
@@ -518,7 +520,7 @@ class TradePlanEngine:
         if (pos.contracts > previous or leverage_changed) and self.control == "RUNNING":
             self.pause()
         self.event(p, f"外部调仓，重新核算 {pos.contracts} 张，杠杆 {pos.leverage} 倍")
-        self.t.alert(f"{pos.instrument} 检测到外部调仓，当前 {pos.contracts} 张，更新保护")
+        self.t.alert(f"{pos.instrument} 检测到外部调仓，当前 {pos.contracts} 张，更新保护", "position")
         self.save()
 
     async def manage(self, p, raw, *, full=False):
@@ -684,5 +686,5 @@ class TradePlanEngine:
         if t.risk.weekly_halt or t.risk.daily_halt or t.risk.profit_halt or t.risk.loss_streak >= 3:
             if self.control == "RUNNING":
                 self.state["control"] = "PAUSED"
-                t.alert("亏损熔断，已暂停托管")
+                t.alert("亏损熔断，已暂停托管", "circuit_breaker")
                 self.save()

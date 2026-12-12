@@ -7,7 +7,7 @@ import os
 import secrets
 import shutil
 import tempfile
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import Any, Literal
 
@@ -176,6 +176,8 @@ class IntegrationState:
     voters: list[AiConfig] = field(default_factory=list)
     backup: AiConfig | None = None
     review_mode: Literal["balanced", "strict"] = "balanced"
+    decision_timeout_seconds: int = 0
+    tool_timeout_seconds: int = 60
     modal_budget_usd: float = 30
     voting: bool = False
     auto_wake: bool = True
@@ -264,7 +266,7 @@ class IntegrationStore:
         timeout = ai_raw.get("timeout_seconds", 45)
         if not isinstance(timeout, int) or isinstance(timeout, bool):
             timeout = 45
-        timeout = max(5, min(180, timeout))
+        timeout = max(5, min(600, timeout))
 
         gate_raw = raw.get("ai_risk_gate_enabled")
         ai_risk_gate_enabled = gate_raw if isinstance(gate_raw, bool) else None
@@ -286,6 +288,8 @@ class IntegrationStore:
             modal_token_id=self._decrypt_optional(raw.get("modal_token_id")),
             modal_token_secret=self._decrypt_optional(raw.get("modal_token_secret")),
             modal_workspace=raw.get("modal_workspace", ""),
+            decision_timeout_seconds=raw.get("decision_timeout_seconds", 0),
+            tool_timeout_seconds=raw.get("tool_timeout_seconds", 60),
             strategy_prompt=raw.get("strategy_prompt", ""),
             voters=[AiConfig(**{**row, "api_key": self._decrypt_optional(row.get("api_key"))})
                     for row in raw.get("voters", [])],
@@ -370,6 +374,13 @@ class IntegrationStore:
                 return env_slot
         return OkxSlot()
 
+    def preview_okx(self, target: OkxTarget, patch: dict) -> OkxSlot:
+        slot = replace(self.state.okx_demo if target == "demo" else self.state.okx_live)
+        if not any(not is_blank_or_masked(value) for value in patch.values()):
+            return self.effective_okx_credentials(target)
+        self._apply_slot_patch(slot, patch, fallback=self.effective_okx_credentials(target))
+        return slot
+
     def okx_source(self, target: OkxTarget) -> Literal["ui", "env", "none"]:
         slot = self.state.okx_demo if target == "demo" else self.state.okx_live
         if slot.configured:
@@ -440,7 +451,9 @@ class IntegrationStore:
         return None
 
     def options(self):
-        return {k: getattr(self.state, k) for k in ("voting", "auto_wake", "modal_enabled", "modal_app", "review_mode", "modal_budget_usd", "strategy_prompt")}
+        return {k: getattr(self.state, k) for k in ("voting", "auto_wake", "modal_enabled", "modal_app", "review_mode",
+                                                   "decision_timeout_seconds", "tool_timeout_seconds",
+                                                   "modal_budget_usd", "strategy_prompt")}
 
     def update_ai(
         self,
@@ -484,7 +497,7 @@ class IntegrationStore:
         if agy_binary_path is not None:
             ai.agy_binary_path = agy_binary_path.strip() or "agy"
         if timeout_seconds is not None:
-            ai.timeout_seconds = max(5, min(180, timeout_seconds))
+            ai.timeout_seconds = max(5, min(600, timeout_seconds))
         if execution_mode is not None:
             ai.execution_mode = execution_mode
         if allow_live_auto is not None:

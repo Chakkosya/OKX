@@ -40,7 +40,7 @@ def archive_market(history: dict, frame: dict, funding: dict, marks: dict) -> No
             mark = prices.get(point.timestamp)
             if mark is not None or point.timestamp not in known:
                 known[point.timestamp] = (point.timestamp, point.value, mark)
-        rates[symbol] = sorted(known.values())
+        rates[symbol] = [known[ts] for ts in sorted(known)]
     for symbol, points in list(rates.items()):
         points = [point for point in points if point[0] >= cutoff]
         if points:

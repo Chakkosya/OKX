@@ -33,6 +33,12 @@ function Report({ decision: d, expanded=false }: {decision: Decision;expanded?:b
       {d.instruction && ' · '+d.instruction}　{d.model_called===false?'规则判断 · 未调用模型':(d.model || d.provider || '')}
       {d.model_called && ' · 思维强度 '+(d.reasoning_effort==='auto'?'默认':d.reasoning_effort)}
       {d.failover && ' · 已使用备用模型'}　{d.latency_ms!=null && number(d.latency_ms/1000)+' 秒'}</p>
+    {d.failure_at && <p className="yellow">异常位置　{d.failure_at}</p>}
+    {d.failover_reason && <p className="yellow">切换备用原因　{d.failover_reason}</p>}
+    {d.timeout_budget && <small>整轮上限 {d.timeout_budget.total} 秒 · 主模型单次 {d.timeout_budget.primary} 秒
+      {d.timeout_budget.backup > 0 && ' · 备用单次 '+d.timeout_budget.backup+' 秒'}
+      {d.source !== 'review' && ' · 压测或回放每次 '+d.timeout_budget.tool+' 秒'}
+      {d.timeout_budget.rounds > 0 && ' · 评审 '+d.timeout_budget.rounds+' 轮，每人单次 '+d.timeout_budget.voters.join(' / ')+' 秒'}</small>}
     {facts && <div className="evidence">
       <div className="section-head"><strong>当时的市场与筛选依据</strong><small>{facts.timestamp ? new Date(facts.timestamp).toLocaleString():'暂无快照'}</small></div>
       <p>扫描 {facts.scanned ?? '—'}　观察 {facts.universe}　精选 {facts.qualified}　门槛 {percent(facts.threshold)}</p>
@@ -58,12 +64,14 @@ function Report({ decision: d, expanded=false }: {decision: Decision;expanded?:b
     {a.tool_verification_summary && <p>{a.tool_verification_summary}</p>}
     {d.budget_preview && <Budget data={d.budget_preview}/>}
     <div className="holdings">{stress && <div className="inset"><h3>压力测试 · {engine(stress.engine)}</h3>
+      {stress.fallback_reason && <p className="yellow">{stress.fallback_reason}</p>}
       {stress.notional_usdt && <small>测算名义金额 {number(stress.notional_usdt)} USDT · {stress.paths} 条路径</small>}
       <p>净期望 {number(stress.expected_value_usdt)} USDT　99% CVaR {number(stress.cvar_99_usdt)} USDT</p>
       {stress.fill_prob != null && <p>入场 {percent(stress.fill_prob)}　部分成交 {percent(stress.partial_fill_prob)}</p>}
       <small>扫损 {percent(stress.hit_sl_prob)}　反转 {percent(stress.stop_reversal_prob)}　TP1 {percent(stress.tp1_prob)}　强平 {percent(stress.tail_liquidation_prob)}</small>
     </div>}
     {replay && <div className="inset"><h3>同类行情回放 · {engine(replay.engine)}</h3>
+      {replay.fallback_reason && <p className="yellow">{replay.fallback_reason}</p>}
       {replay.sample_size ? <><p>{replay.sample_size} 笔 · 胜率 {percent(replay.win_rate)} · 盈亏比 {number(replay.payoff_ratio)}</p>
         <small>最大回撤 {number(replay.max_drawdown_pct)}%　同币 {replay.own_samples ?? '—'} 笔　含 15 分钟数据 {replay.samples_15m ?? 0} 笔</small>
         {!!replay.windows?.length && <details><summary>滚动样本外验证 · {replay.windows.length} 窗</summary>
@@ -161,7 +169,7 @@ export function AiAssistantPanel({api,account,latest,monitor,plans,journal,refre
     <div className="section-head"><div><h2>AI 全市场选币</h2>
       <small>{account?.voting ? '多模型表决' : '单模型决策'} · {account?.auto ? '事件自动唤醒，无需对话' : '等待主动扫描'}
         {account?.wake.reason && ' · 上次唤醒 '+account.wake.reason}</small></div>
-      {account?.regime && <span className={'tag '+account.regime.light.toLowerCase()}>BTC　{account.regime.state_label_zh} · 风险 {account.regime.risk_score_0_100}</span>}
+      {account?.regime && (!monitor?.market || monitor.market.fresh) && <span className={'tag '+account.regime.light.toLowerCase()}>BTC　{account.regime.state_label_zh} · 风险 {account.regime.risk_score_0_100}</span>}
     </div>
     <div className="scan">
       <button className="primary" disabled={disabled || busy || monitor?.busy || !account}
@@ -171,7 +179,8 @@ export function AiAssistantPanel({api,account,latest,monitor,plans,journal,refre
       {!account?.auto && <button onClick={openSettings}>{account?.ai_configured ? '设置自动托管' : '接入 AI'}</button>}
     </div>
     {error && <p role="alert" className="error">{error}</p>}
-    {monitor?.running && <p role="status">正在处理 · {monitor.running.stage}　记录编号 {monitor.running.audit_id}</p>}
+    {monitor?.running && <p role="status">正在处理 · {monitor.running.stage}
+      {monitor.running.timeout_budget && ' · 整轮上限 '+monitor.running.timeout_budget.total+' 秒'}　记录编号 {monitor.running.audit_id}</p>}
     {latest && <Report decision={latest}/>}
     <h3 className="divider">运行中剧本 · {active.length}</h3>
     {!active.length && <p className="muted">暂无运行中的剧本</p>}

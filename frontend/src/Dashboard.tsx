@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
+import { MarketOverview } from './MarketOverview'
 import { CustodyMonitor } from './CustodyMonitor'
 import { AiAssistantPanel, DecisionLog } from './AiAssistantPanel'
 import { payload, type Api } from './api'
@@ -36,42 +37,84 @@ export function Dashboard({ api, logout }: { api: Api; logout: () => Promise<voi
   const [busy, setBusy] = useState(false)
   const [control, setControl] = useState<Account['control']>()
   const [closing, setClosing] = useState(false)
-  const requestId = useRef(0)
-  const refresh = useCallback(async () => {
-    const id = ++requestId.current
-    try {
-      const status = await api<{control:Account['control']}>('/control/status')
-      if (id !== requestId.current) return
-      setControl(status.control)
-      const [a,j,p,h,m] = await Promise.all([api<Account>('/account'), api<Journal>('/journal'),
-        api<Plan[]>('/ai/plans'), api<Decision[]>('/ai/history'), api<Monitor>('/ai/monitor')])
-      if (id !== requestId.current) return
-      setControl(a.control)
-      setAccount(a)
-      setJournal(j)
-      setPlans(p)
-      setHistory(h)
-      setMonitor(m)
-      setError('')
-    } catch (e) { setError((e as Error).message) }
-  }, [api])
+  const [dirty,setDirty] = useState(false)
+  const refreshNow = useRef<() => Promise<void>>(async () => {})
+  const refresh = useCallback(() => refreshNow.current(), [])
+
+  function leaveSettings() {
+    if (dirty && !window.confirm('设置中还有未保存的修改，确定放弃并离开？')) return false
+    setDirty(false)
+    return true
+  }
 
   useEffect(() => {
-    void refresh()
+    if (!dirty) return
+    const warn = (event: BeforeUnloadEvent) => { event.preventDefault(); event.returnValue = true }
+    window.addEventListener('beforeunload',warn)
+    return () => window.removeEventListener('beforeunload',warn)
+  }, [dirty])
+
+  useEffect(() => {
     let socket: WebSocket, retry: number
-    let closed = false
+    let closed = false, quotes = false, details = false
+    let lastFull = 0, lastRequest = 0
+    let inFlight: Promise<void> | undefined
+
+    async function load(full: boolean) {
+      lastRequest = Date.now()
+      quotes = false
+      const calls: Promise<void>[] = [
+        api<Account>('/account').then(a => {
+          if (!closed) { setAccount(a); setControl(a.control) }
+        }).catch(async failure => {
+          const status = await api<{control:Account['control']}>('/control/status')
+          if (!closed) setControl(status.control)
+          throw failure
+        })
+      ]
+      if (full) {
+        details = false
+        lastFull = lastRequest
+        calls.push(
+          api<Journal>('/journal').then(j => { if (!closed) setJournal(j) }),
+          api<Plan[]>('/ai/plans').then(p => { if (!closed) setPlans(p) }),
+          api<Decision[]>('/ai/history').then(h => { if (!closed) setHistory(h) }),
+          api<Monitor>('/ai/monitor').then(m => { if (!closed) setMonitor(m) }),
+        )
+      }
+      const failure = (await Promise.allSettled(calls)).find(r => r.status === 'rejected')
+      if (!closed && (failure || full)) setError(failure ? failure.reason.message : '')
+    }
+
+    function start(full: boolean) {
+      inFlight = load(full).finally(() => { inFlight = undefined })
+      return inFlight
+    }
+    refreshNow.current = async () => {
+      if (inFlight) await inFlight
+      if (!closed) await (inFlight ?? start(true))
+    }
+    void start(true)
     function connect() {
       socket = new WebSocket((location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + '/ws/stream')
-      socket.onopen = () => setOnline(true)
-      socket.onmessage = () => void refresh()
+      socket.onopen = () => { if (!closed) setOnline(true) }
+      socket.onmessage = event => {
+        if (event.data && JSON.parse(event.data).type === 'update') details = true
+        else quotes = true
+      }
       socket.onclose = () => {
         if (!closed) { setOnline(false); retry = window.setTimeout(connect, 3000) }
       }
     }
     connect()
-    const poll = window.setInterval(() => { if (socket.readyState !== 1) void refresh() }, 5000)
+    // Preserve changes arriving during a slow read. Only user actions bypass the cadence.
+    const poll = window.setInterval(() => {
+      if (inFlight || Date.now() - lastRequest < 900) return
+      const full = details || Date.now() - lastFull >= (socket.readyState === 1 ? 15000 : 5000)
+      if (full || quotes) void start(full)
+    }, 1000)
     return () => { closed = true; clearTimeout(retry); clearInterval(poll); socket.close() }
-  }, [refresh])
+  }, [api])
 
   const stopping = closing || control === 'STOP_CLOSING'
   const stopped = control === 'STOPPED'
@@ -103,17 +146,18 @@ export function Dashboard({ api, logout }: { api: Api; logout: () => Promise<voi
     <header className="topbar"><div className="top-inner">
       <div className="brand"><span className="brand-symbol">Q</span> OKX 量化托管</div>
       <nav className="console-tabs" aria-label="控制台导航">
-        <button aria-pressed={tab==='home'} onClick={() => setTab('home')}>收益与 AI 托管</button>
-        <button aria-pressed={tab==='logs'} onClick={() => setTab('logs')}>托管日志</button>
+        <button aria-pressed={tab==='home'} onClick={() => leaveSettings() && setTab('home')}>收益与 AI 托管</button>
+        <button aria-pressed={tab==='logs'} onClick={() => leaveSettings() && setTab('logs')}>托管日志</button>
         <button aria-pressed={tab==='settings'} onClick={() => setTab('settings')}>接入与风控设置</button>
+        <a href="/intel.html" target="_blank" rel="noopener">市场情报 ↗</a>
       </nav>
       <div className="top-actions"><span className={'connection '+(online ? 'online' : 'offline')}><i/>{online ? '实时连接' : '重新连接中'}</span>
-        <button onClick={() => void logout().catch(e => setError(e.message))}>退出 / 锁定</button></div>
+        <button onClick={() => { if (leaveSettings()) void logout().catch(e => setError(e.message)) }}>退出 / 锁定</button></div>
     </div></header>
     <main className="workspace console">
       {error && <div className="notice error" role="alert">{error} <button onClick={refresh}>刷新</button></div>}
       {tab==='logs' ? <DecisionLog api={api} revision={[control,account?.mode,history[0]?.audit_id,journal?.trades[0]?.net_pnl_usdt,...plans.map(p=>p.status+p.stop+p.tp1_filled)].join('/')}/> :
-       tab==='settings' ? <IntegrationsPanel api={api} onRefresh={refresh}/> : <>
+       tab==='settings' ? <IntegrationsPanel api={api} onRefresh={refresh} onDirtyChange={setDirty}/> : <>
         <section className="panel portfolio">
           <div className="section-head">
             <div className="mode-group"><span className={'mode '+(account?.mode === 'okx_live' ? 'live':'')}>{account ? modes[account.mode] : '读取中'}</span>
@@ -164,6 +208,7 @@ export function Dashboard({ api, logout }: { api: Api; logout: () => Promise<voi
           {account?.warning && <p className="error" role="alert">{account.warning}</p>}
           {message && <p role="status">{message}</p>}
         </section>
+        <MarketOverview api={api} account={account} monitor={monitor} refresh={refresh} openSettings={() => setTab('settings')}/>
         <AiAssistantPanel api={api} account={account} latest={history[0]} plans={plans} journal={journal} refresh={refresh}
           monitor={monitor} openSettings={() => setTab('settings')} disabled={!!(stopping || stopped || paused || cooling)}/>
       </>}

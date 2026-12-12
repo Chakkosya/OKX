@@ -33,6 +33,7 @@ class TradingService:
         self.account: Account | None = None
         self.lock = asyncio.Lock()
         self.revision = 0
+        self.details_revision = 0
         self.cancel_pending = False
         self.active = []
         self.trades = []
@@ -43,7 +44,10 @@ class TradingService:
         self.last_error = ""
         self.runtime = None
         self.engine = TradePlanEngine(self)
-        self.alert = lambda message: self.runtime.alert(message) if self.runtime else None
+
+    def alert(self, message, event="error"):
+        if self.runtime:
+            self.runtime.alert(message, event)
 
     def _paper(self, mode):
         return PaperExchangeAdapter(shadow=mode == "shadow", path=self.store.data_dir / f"{mode}.json")
@@ -67,8 +71,10 @@ class TradingService:
             return "shadow" if self.exchange.shadow else "paper"
         return "okx_demo" if getattr(self.exchange, "simulated", self.settings.okx_simulated) else "okx_live"
 
-    def changed(self) -> None:
+    def changed(self, *, quote=False) -> None:
         self.revision += 1
+        if not quote:
+            self.details_revision = self.revision
 
     @property
     def trading_blocked(self) -> bool:
@@ -136,13 +142,13 @@ class TradingService:
             reason = "、".join(gate["halt_reasons"]) or "市场风控暂停新开仓"
             raise TradingError(f"情报风控拦截新开仓：{reason}", 409)
 
-    async def reconcile(self):
+    async def reconcile(self, *, quote=False):
         account = await self.exchange.account()
         self.engine.decorate(account)
         self.account = account
         self.risk.observe(account)
         self.marks.update({s: p.mark_price for s, p in account.positions.items()})
-        self.changed()
+        self.changed(quote=quote)
         return account
 
     async def account_view(self):
@@ -161,8 +167,8 @@ class TradingService:
             "positions": TypeAdapter(list[Position]).dump_python(list(account.positions.values()), mode="json"),
         }
 
-    async def test_okx_connection(self, target: OkxTarget):
-        creds = self.store.effective_okx_credentials(target)
+    async def test_okx_connection(self, target: OkxTarget, draft=None):
+        creds = self.store.preview_okx(target, draft or {})
         if not creds.configured:
             raise TradingError("请先填写 OKX API 凭证", 400)
         client = self._okx_client_factory(creds.api_key, creds.api_secret, creds.passphrase,
@@ -264,14 +270,13 @@ class TradingService:
         if isinstance(self.exchange, PaperExchangeAdapter):
             await self.exchange.update_mark(symbol, price)
             if pos:
-                await self.reconcile()
+                await self.reconcile(quote=True)
         elif pos:
             before = pos.unrealized_pnl_usdt
             pos.mark(price)
             self.account.equity += pos.unrealized_pnl_usdt - before
             self.risk.observe(self.account)
-        if pos:
-            self.changed()
+            self.changed(quote=True)
         if self.active:
             await self.engine.tick(self.raw, symbol=symbol)
 

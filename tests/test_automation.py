@@ -23,6 +23,7 @@ def test_primary_outage_switches_once_and_redacts(trader, settings, monkeypatch)
 
     monkeypatch.setattr(engine, "complete", run)
     result = trader.post("/api/ai/analyze", json={}).json()
+    assert "HTTP 429" in result["failover_reason"]
     assert result["failover"] and result["model"] == "reserve" and result["votes"][0]["model"] == "reserve"
     models = trader.get("/api/ai/monitor").json()["models"]
     assert models[0]["failures"] == 1 and models[1]["last_success"]

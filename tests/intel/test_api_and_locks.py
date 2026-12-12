@@ -240,3 +240,43 @@ def test_held_contract_indicators_are_private_and_do_not_extend_entry_pool(intel
     assert row["calibrated_confidence"] is None
     public = intel_service.ai_context()
     assert not public["technical"] and not public["universe"]
+
+
+def test_refresh_after_four_hours_merges_persisted_and_new_funding(intel_service, clock):
+    from intel.data_pipeline import FOUR_HOURS
+    from intel.universe import BTC
+
+    async def exercise():
+        await intel_service.refresh(scheduled=True)
+        store = intel_service.store
+        first = store.read("market_history")["funding"][BTC]
+        clock[0] += FOUR_HOURS
+        await intel_service.refresh(scheduled=True, manual_scan=True)
+        middle = store.read("market_history")
+        assert len(middle["frames"]) == 2
+        assert middle["funding"][BTC][0] == first[0]
+        assert middle["funding"][BTC][-1][0] > first[-1][0]
+        clock[0] += FOUR_HOURS
+        result = await intel_service.refresh(scheduled=True)
+        after = store.read("market_history")
+        assert len(after["frames"]) == 3 and result["ai_context"]["data_freshness_ok"]
+        for points in after["funding"].values():
+            timestamps = [row[0] for row in points]
+            assert timestamps == sorted(set(timestamps))
+        assert after["funding"][BTC][-1][2] is not None
+        assert intel_service.snapshot()["scanned_at"] == clock[0]
+
+    asyncio.run(exercise())
+
+
+def test_archive_failure_does_not_append_unpublished_signals(intel_service, monkeypatch):
+    import pytest
+
+    def unavailable(*args):
+        raise OSError("unavailable")
+
+    monkeypatch.setattr(intel_service, "_archive", unavailable)
+    with pytest.raises(OSError):
+        asyncio.run(intel_service.refresh(scheduled=True))
+    assert not intel_service.store.read("signals_ledger", [])
+    assert not intel_service.snapshot()

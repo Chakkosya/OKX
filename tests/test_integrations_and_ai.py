@@ -30,6 +30,7 @@ NEW_PROTECTED = [
     ("POST", "/api/integrations/ai/agy-login/submit"),
     ("POST", "/api/integrations/ai/agy-login/cancel"),
     ("POST", "/api/ai/analyze"),
+    ("POST", "/api/ai/market/refresh"),
     ("POST", "/api/ai/proposals/nonexistent/execute"),
     ("GET", "/api/ai/history"),
     ("GET", "/api/journal"),

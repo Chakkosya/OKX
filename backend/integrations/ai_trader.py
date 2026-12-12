@@ -2,8 +2,10 @@ import asyncio
 import json
 import logging
 import time
+import traceback
 import uuid
 from collections import Counter
+from contextlib import asynccontextmanager
 from dataclasses import asdict
 from decimal import Decimal as D
 from statistics import mean
@@ -191,7 +193,32 @@ class AiTraderService:
 
     @staticmethod
     def model_key(c):
-        return (c.provider, c.model, c.base_url, c.agy_binary_path, c.reasoning_effort)
+        return (c.provider, c.model, c.base_url, c.agy_binary_path, c.reasoning_effort, c.timeout_seconds)
+
+    def time_budget(self, *, review=False):
+        state = self.store.state
+        primary = state.ai.timeout_seconds
+        backup = state.backup.timeout_seconds if state.backup else 0
+        rounds = (2 if state.review_mode == "strict" else 1) if state.voting else 0
+        voters = [v.timeout_seconds for v in state.voters] if rounds else []
+        # Failover switches once. Reviewers in each ballot run concurrently.
+        model_time = (1 if review else 5) * max(primary, backup) + min(primary, backup)
+        tool_time = 0 if review else 4 * state.tool_timeout_seconds
+        total = state.decision_timeout_seconds or (30 + model_time + tool_time + rounds * max(voters, default=0))
+        return dict(total=total, primary=primary, backup=backup, tool=state.tool_timeout_seconds,
+                    rounds=rounds, voters=voters)
+
+    @asynccontextmanager
+    async def decision_deadline(self, record):
+        budget = record["timeout_budget"] = self.time_budget(review=record["source"] == "review")
+        deadline = asyncio.timeout(budget["total"])
+        try:
+            async with deadline:
+                yield
+        except TimeoutError:
+            if deadline.expired():
+                raise TradingError(f"整轮决策超时（上限 {budget['total']} 秒）", 504) from None
+            raise
 
     def monitor(self):
         t = self.trading
@@ -203,7 +230,25 @@ class AiTraderService:
             models.extend((f"评审 {i+1}", c) for i, c in enumerate(state.voters))
         filtered = Counter(r["filter_note_zh"] for r in t.raw.get("universe", [])
                            if not r.get("selected") and r.get("filter_note_zh"))
-        return dict(running=self.running, shadow_run=t.engine.state.get("shadow_run"), modal=self.meter.view(),
+        notifications = t.runtime.intel.store.config().notifications
+        ranked = sorted((r for r in t.raw.get("universe", []) if r.get("calibrated_confidence") is not None),
+                        key=lambda r: -r["calibrated_confidence"])
+        high_risk = [n for n in t.raw.get("black_swan_alerts", {}).get("news_alerts", []) if n.get("severity") == "HIGH"]
+        market = dict(fresh=bool(t.raw.get("data_freshness_ok")), external=bool(t.settings.ai_context_url),
+                      headlines=[n["title"] for n in high_risk if n.get("title")][:3],
+                      selection=t.raw.get("selection", {}), macro=t.raw.get("macro_countdown", {}),
+                      stablecoins=t.raw.get("black_swan_alerts", {}).get("stablecoin_status", {}),
+                      ranking=[{k: row.get(k) for k in ("symbol", "direction", "calibrated_confidence",
+                                                       "selected", "filter_note_zh")} for row in ranked])
+        slot = "live" if t.mode == "okx_live" else "demo"
+        setup = dict(mode=t.mode, channel_configured=t.mode in ("paper", "shadow") or self.store.effective_okx_credentials(slot).configured,
+                     ai_configured=self.store.is_ai_configured(), auto_wake=state.auto_wake,
+                     allow_live_auto=state.ai.allow_live_auto,
+                     notifications_enabled=notifications.enabled, channels=notifications.channels,
+                     trading_alerts=any((notifications.notify_on_open, notifications.notify_on_close,
+                                         notifications.notify_on_position, notifications.notify_on_approval,
+                                         notifications.notify_on_circuit_breaker, notifications.notify_on_error)))
+        return dict(market=market, setup=setup, running=self.running, shadow_run=t.engine.state.get("shadow_run"), modal=self.meter.view(),
                     portfolio=portfolio(t.active, t.raw.get("technical", {})), busy=self.busy,
                     filtered=dict(filtered.most_common()), models=[dict(role=role, provider=c.provider, model=c.model, reasoning_effort=c.reasoning_effort,
                     **self.health.get(self.model_key(c), {})) for role, c in models],
@@ -228,12 +273,12 @@ class AiTraderService:
             plan, trade = plans.get(ref), trades.get(ref)
             if kind == "closed" and (not trade or row.get("source") == "review"):
                 continue
-            if kind == "errors" and not (row.get("downgraded") or row.get("evidence", {}).get("remaining_blocks")):
+            if kind == "errors" and not (row.get("downgraded") or row.get("failover") or row.get("evidence", {}).get("remaining_blocks")):
                 continue
             if kind in ("automatic", "manual", "review") and row.get("source") != kind:
                 continue
             symbol = row.get("instrument") or (row.get("plan") or {}).get("instrument", "")
-            text = " ".join([symbol, row.get("summary", ""), row.get("instruction", ""), row.get("model", ""),
+            text = " ".join([symbol, row.get("summary", ""), row.get("failover_reason", ""), row.get("instruction", ""), row.get("model", ""),
                              row.get("audit_id", ""), ref or "", *row.get("evidence", {}).get("candidate_comparison", {})])
             if query and query.casefold() not in text.casefold():
                 continue
@@ -253,19 +298,28 @@ class AiTraderService:
 
     def progress(self, record, stage):
         record["stage"] = stage
-        self.running = {k: record[k] for k in ("audit_id", "created_at", "stage", "source")}
+        self.running = {k: record.get(k) for k in ("audit_id", "created_at", "stage", "source", "timeout_budget")}
         self.trading.changed()
 
-    def scan_failure(self, exc):
+    @staticmethod
+    def trace_failure(record, exc):
+        frames = traceback.extract_tb(exc.__traceback__)
+        location = " > ".join(f"{frame.name}:{frame.lineno}" for frame in frames[-6:])
+        record["failure_at"] = location
+        log.error("Scan %s %s %s %s", record["audit_id"], record["stage"], type(exc).__name__, location)
+
+    def scan_failure(self, exc, started):
         now = time.time()
         if now - getattr(self, "last_scan_failure", 0) < 300:
             return
         self.last_scan_failure = now
         record = dict(audit_id=uuid.uuid4().hex, mode=self.trading.mode, created_at=utc_iso(now),
                       source="automatic", instruction="定时行情巡检", action="hold", status="hold",
-                      model="", stage="刷新行情", downgraded=True, analysis={}, tools=[], votes=[],
+                      model="", model_called=False, stage="刷新行情", downgraded=True, analysis={}, tools=[], votes=[],
                       summary=f"行情巡检失败（{type(exc).__name__}），等待下一轮刷新")
-        self.save_record(record, time.monotonic())
+        self.trace_failure(record, exc)
+        self.save_record(record, started)
+        self.trading.alert(record["summary"])
 
     async def _build_context(self):
         t = self.trading
@@ -317,11 +371,11 @@ class AiTraderService:
                     remaining_portfolio_risk_usdt=str(remaining), regime_memory=memory(t.trades, regime),
                     recent_decisions=[{k: row[k] for k in ("created_at", "summary", "action")} for row in self.history()[:5]])
 
-    async def _complete(self, config, system, prompt):
+    async def _complete(self, config, system, prompt, role):
         start = time.monotonic()
         health = self.health.setdefault(self.model_key(config), {})
         try:
-            async with asyncio.timeout(min(config.timeout_seconds, 18 if self.store.state.backup else 45)):
+            async with asyncio.timeout(config.timeout_seconds):
                 result = await self.ai_engine.complete(config, system_prompt=system, user_prompt=prompt,
                                                        data_dir=self.store.data_dir)
             message = result["text"].strip()
@@ -331,7 +385,12 @@ class AiTraderService:
             if not isinstance(response, dict):
                 raise ValueError("模型未返回决策对象")
         except (TimeoutError, TradingError, OSError, ValueError) as exc:
-            detail = str(exc) if isinstance(exc, TradingError) else "模型超时、连接或 JSON 异常"
+            if isinstance(exc, TimeoutError) or isinstance(exc, TradingError) and exc.status == 504:
+                detail = f"{role}超时（{config.model or config.provider}，单次上限 {config.timeout_seconds} 秒）"
+            elif isinstance(exc, TradingError):
+                detail = f"{role} · {exc}"
+            else:
+                detail = role + ("返回的 JSON 无效" if isinstance(exc, ValueError) else "连接失败")
             health.update(error=detail, failures=health.get("failures", 0) + 1)
             raise ModelUnavailable(detail, 502) from None
         else:
@@ -346,22 +405,24 @@ class AiTraderService:
         record.update(model_called=True, reasoning_effort=active.reasoning_effort)
         system += "\n策略偏好（在既定工具、输出格式和风控限制内使用）\n" + (state.strategy_prompt.strip() or DEFAULT_STRATEGY_PROMPT)
         try:
-            return await self._complete(active, system, prompt)
-        except ModelUnavailable:
+            return await self._complete(active, system, prompt, "备用模型" if record.get("failover") else "主模型")
+        except ModelUnavailable as exc:
             if not state.backup or record.get("failover"):
                 raise
-            record.update(failover=True, model=state.backup.model, provider=state.backup.provider,
+            record.update(failover=True, failover_reason=str(exc), model=state.backup.model, provider=state.backup.provider,
                           reasoning_effort=state.backup.reasoning_effort)
-            self.trading.alert("主模型请求失败，已切换至备用模型")
-            return await self._complete(state.backup, system, prompt)
+            self.trading.alert(f"{exc}，已切换至备用模型")
+            self.progress(record, "备用模型接管 · " + record["stage"])
+            return await self._complete(state.backup, system, prompt, "备用模型")
 
     async def _vote(self, voter, role, prompt):
         try:
-            answer = await self._complete(voter, role + '。独立核对事实，仅输出 {"approve":true或false,"reason":"理由"}', prompt)
+            answer = await self._complete(voter, role + '。独立核对事实，仅输出 {"approve":true或false,"reason":"理由"}', prompt, "评审")
             return dict(model=voter.model, role=role, effort=voter.reasoning_effort, approve=answer.get("approve") is True,
                         reason=str(answer.get("reason", ""))[:300])
-        except (TradingError, ValueError, OSError, AttributeError):
-            return dict(model=voter.model, role=role, effort=voter.reasoning_effort, approve=False, reason="评审不可用", unavailable=True)
+        except (TradingError, ValueError, OSError, AttributeError) as exc:
+            return dict(model=voter.model, role=role, effort=voter.reasoning_effort, approve=False,
+                        reason=str(exc) if isinstance(exc, TradingError) else "评审不可用", unavailable=True)
 
     async def ballot(self, record, prompt, proposal):
         settings = self.store.state
@@ -379,17 +440,23 @@ class AiTraderService:
                  ["技术分析", "风险审查", "反方质疑", "流动性分析"])
         question = prompt + "\n独立评估参数与证据：" + json.dumps(proposal, ensure_ascii=False, default=str)
         # No primary reasoning or other reviewers' votes are included in the first pass.
+        self.progress(record, "独立评审")
         initial = await asyncio.gather(*(self._vote(v, role, question) for v, role in zip(reviewers, roles)))
         votes = initial
         if strict:
             record["independent"] = initial
             objections = [v["reason"] for v in initial] + [record["summary"]]
             second = question + "\n交叉审查以下匿名意见：" + json.dumps(objections, ensure_ascii=False)
+            self.progress(record, "交叉评审")
             votes = await asyncio.gather(*(self._vote(v, role, second) for v, role in zip(reviewers, roles)))
         record["votes"] = [dict(model=record["model"], role="主模型", approve=True, reason="提出方案"), *votes]
-        if strict and (not votes[0]["approve"] or any(v.get("unavailable") for v in [*initial, *votes])):
+        issues = [v["reason"] for v in (initial + votes if strict else votes) if v.get("unavailable")]
+        majority = sum(v["approve"] for v in record["votes"]) * 2 > len(record["votes"])
+        if issues and (strict or not majority):
+            raise TradingError("评审未通过 · " + "、".join(dict.fromkeys(issues)))
+        if strict and not votes[0]["approve"]:
             raise TradingError("严格审查未通过，风险否决或评审缺席")
-        if sum(v["approve"] for v in record["votes"]) * 2 <= len(record["votes"]):
+        if not majority:
             raise TradingError("投票未过半，保持观望")
 
     async def review(self, p, reason):
@@ -402,7 +469,8 @@ class AiTraderService:
                       model=self.store.state.ai.model, provider=self.store.state.ai.provider,
                       action="hold", status="review", instruction=reason, tools=[], analysis={}, votes=[], summary=reason)
         try:
-            async with asyncio.timeout(50):
+            async with self.decision_deadline(record):
+                self.progress(record, "持仓复评")
                 context = await self._build_context()
                 record["evidence"] = explain(context["intel_snapshot"])
                 f = context["intel_snapshot"].get("technical", {}).get(p["instrument"])
@@ -423,10 +491,12 @@ class AiTraderService:
                     await t.engine.adjust(p, decision)
                     record["action"] = decision.action
         except (ValueError, TradingError, OSError, TimeoutError, ArithmeticError, TypeError, KeyError) as exc:
-            record.update(summary=str(exc) if isinstance(exc, TradingError) else f"持仓复评未完成（{type(exc).__name__}）", downgraded=True)
+            detail = str(exc) if isinstance(exc, TradingError) else f"持仓复评未完成（{type(exc).__name__}）"
+            record.update(summary=record["stage"] + " · " + detail, downgraded=True)
             t.alert(record["summary"])
         finally:
             self.busy = False
+            self.running = None
         self.save_record(record, started)
 
     def qualify(self, sim, stats, spec, raw):
@@ -500,11 +570,19 @@ class AiTraderService:
         prompt = json.dumps({**context, "intel_snapshot": snapshot, "instruction": record["instruction"]},
                             ensure_ascii=False, default=str, separators=(",", ":"))
 
+        async def compute(label, job):
+            seconds = record["timeout_budget"]["tool"]
+            try:
+                async with asyncio.timeout(seconds):
+                    return await job
+            except TimeoutError:
+                raise TradingError(f"{label}超时（上限 {seconds} 秒）", 504) from None
+
         async def replay(args):
             job = dict(**args.model_dump(mode="json"), as_of=time.time(), regime=raw["global_regime"]["state"],
                        taker_fee=str(specs[args.instrument].taker_fee))
             history = lambda: IntelStore(self.store.data_dir).read("market_history", {})
-            return (await simulator.batch([job], app=app, meter=self.meter, history=history))[0]
+            return (await compute("历史回放", simulator.batch([job], app=app, meter=self.meter, history=history)))[0]
 
         for turn in range(5):
             self.progress(record, f"模型评估 · 第 {turn + 1} 轮")
@@ -536,15 +614,16 @@ class AiTraderService:
                     job = {**f, **args.model_dump(mode="json", exclude_none=True), "as_of": time.time(), "rules": {k: str(v) for k, v in asdict(specs[s]).items()}}
                     cap = leverage_cap(s, raw["global_regime"]["light"], D(str(f["atr_pct_4h"])), t.risk.limits)
                     if name == "optimize_risk_grid":
-                        result = await simulator.optimize(job, cap, app, self.meter)
+                        result = await compute("网格压测", simulator.optimize(job, cap, app, self.meter))
                     else:
                         if s in tested or len(tested) >= 3 or args.leverage > cap:
                             raise TradingError("压测标的重复、超额或杠杆超限")
+                        stress = compute("压测", simulator.batch([job], app=app, meter=self.meter))
                         if args.strategy_type:
-                            reports, history = await asyncio.gather(simulator.batch([job], app=app, meter=self.meter), replay(replay_for(args)))
+                            reports, history = await asyncio.gather(stress, replay(replay_for(args)))
                             result = {**reports[0], "replay": history}
                         else:
-                            result = (await simulator.batch([job], app=app, meter=self.meter))[0]
+                            result = (await stress)[0]
                         result = {**result, **self.qualify(args, result, specs[s], raw)}
                         tested[s] = (args, result)
             trace.append(dict(tool=name, args=args.model_dump(mode="json"), result=result))
@@ -583,6 +662,7 @@ class AiTraderService:
         record["stress"] = simulator.for_budget(stats, budget)
         args = replay_for(requested)
         existing = next((r for r in trace if r["tool"] == "replay_similar_regime" and Replay(**r["args"]) == args), None)
+        self.progress(record, "历史回放")
         record["replay"] = existing["result"] if existing else stats.get("replay") or await replay(args)
         if not existing:
             trace.append(dict(tool="replay_similar_regime", args=args.model_dump(mode="json"), result=record["replay"]))
@@ -620,7 +700,7 @@ class AiTraderService:
                 if generation != t.generation:
                     raise TradingError("运行配置已变化，请重新评估")
                 t.raw = await t.context()
-            async with asyncio.timeout(50):
+            async with self.decision_deadline(record):
                 self.progress(record, "读取账户与指标")
                 context = await self._build_context()
                 record["evidence"] = explain(context["intel_snapshot"])
@@ -639,7 +719,7 @@ class AiTraderService:
             if isinstance(error, TradingError):
                 detail = str(error)
             elif isinstance(error, TimeoutError):
-                detail = "处理超时，请检查行情网络或模型响应速度"
+                detail = "行情刷新超时（上限 120 秒）" if record["stage"] == "刷新行情" else "请求超时"
             elif isinstance(error, OSError):
                 detail = "网络或数据卷读写失败，请检查连接和数据目录权限"
             elif isinstance(error, ValueError) and record.get("model_called"):
@@ -647,10 +727,7 @@ class AiTraderService:
             else:
                 detail = f"处理未完成（{type(error).__name__}）"
             if not isinstance(error, TradingError):
-                import traceback
-                frames = traceback.extract_tb(error.__traceback__)
-                log.error("Scan %s %s %s %s", record["audit_id"], record["stage"], type(error).__name__,
-                          " > ".join(f"{f.name}:{f.lineno}" for f in frames[-6:]))
+                self.trace_failure(record, error)
             record.update(action="hold", status="hold", summary=record["stage"] + " · " + detail, downgraded=True,
                           retryable=not record.get("proposal_id") and (isinstance(error, (ModelUnavailable, TimeoutError))
                           or isinstance(error, TradingError) and error.status >= 500))

@@ -29,13 +29,17 @@ function EffortSelect({provider,model,value,onChange,label}:{provider:AiProvider
   </select></label>
 }
 
-export function IntegrationsPanel({ api, onRefresh }: { api: Api; onRefresh: () => void }) {
+export function IntegrationsPanel({ api, onRefresh, onDirtyChange }: {
+  api: Api; onRefresh: () => void; onDirtyChange: (dirty:boolean) => void
+}) {
   const [data, setData] = useState<IntegrationsView>()
 
   const [busy, setBusy] = useState(false)
   const [feedback, setFeedback] = useState<{ message: string; error: boolean }>()
   const [okxTests, setOkxTests] = useState<Partial<Record<'demo' | 'live', OkxTestResult>>>({})
-  const [aiTest, setAiTest] = useState<AiTestResult>()
+  const [limitsDirty, setLimitsDirty] = useState(false)
+  const [decisionTimeout,setDecisionTimeout] = useState(0)
+  const [toolTimeout,setToolTimeout] = useState(60)
   const [showLiveConfirm, setShowLiveConfirm] = useState(false)
   const [confirmPhrase, setConfirmPhrase] = useState('')
   const [ackLiveRisk, setAckLiveRisk] = useState(false)
@@ -82,11 +86,36 @@ export function IntegrationsPanel({ api, onRefresh }: { api: Api; onRefresh: () 
     setBaseUrl(view.ai.base_url)
     setAgyBinaryPath(view.ai.agy_binary_path)
     setTimeoutSeconds(view.ai.timeout_seconds)
+    setDecisionTimeout(view.decision_timeout_seconds ?? 0)
+    setToolTimeout(view.tool_timeout_seconds ?? 60)
     setExecutionMode(view.ai.execution_mode)
     setAllowLiveAuto(view.ai.allow_live_auto)
     setAiRiskGateEnabled(view.ai_risk_gate_enabled)
     setAiApiKey('')
   }, [])
+
+  const demoDraft = Object.values(demoForm).some(Boolean)
+  const liveDraft = Object.values(liveForm).some(Boolean)
+  const aiDirty = !!data && (
+    provider !== data.ai.provider || model !== data.ai.model || !!aiApiKey || baseUrl !== data.ai.base_url ||
+    effort !== (data.ai.reasoning_effort ?? 'auto') || agyBinaryPath !== data.ai.agy_binary_path ||
+    executionMode !== data.ai.execution_mode || allowLiveAuto !== data.ai.allow_live_auto ||
+    timeoutSeconds !== data.ai.timeout_seconds || decisionTimeout !== (data.decision_timeout_seconds ?? 0) ||
+    toolTimeout !== (data.tool_timeout_seconds ?? 60) || autoWake !== data.auto_wake ||
+    prompt !== (data.strategy_prompt || data.default_strategy_prompt || '') ||
+    threshold !== String(Number(((data.confidence_threshold ?? .62)*100).toFixed(4))) ||
+    aiRiskGateEnabled !== data.ai_risk_gate_enabled || modalEnabled !== data.modal_enabled ||
+    budget !== String(data.modal_budget_usd ?? 30) || modalApp !== data.modal_app ||
+    reviewMode !== (data.review_mode ?? 'balanced') || voting !== data.voting || JSON.stringify(backup) !== JSON.stringify(data.backup ?? undefined) ||
+    JSON.stringify(voters) !== JSON.stringify(data.voters.map((v,saved_index)=>({...v,saved_index})))
+  )
+  const dirty = aiDirty || demoDraft || liveDraft || limitsDirty
+  useEffect(() => { onDirtyChange(dirty) },[dirty,onDirtyChange])
+  useEffect(() => {
+    if (!feedback) return
+    const timer = window.setTimeout(()=>setFeedback(undefined),feedback.error ? 10000 : 5500)
+    return () => clearTimeout(timer)
+  },[feedback])
 
   const loadAll = useCallback(async () => {
     try { syncFromIntegrations(await api<IntegrationsView>('/integrations')) }
@@ -124,7 +153,7 @@ export function IntegrationsPanel({ api, onRefresh }: { api: Api; onRefresh: () 
       setShowLiveConfirm(false)
       setConfirmPhrase('')
       setAckLiveRisk(false)
-      await loadAll()
+      setData(prev => prev && {...prev,active_mode:targetMode})
       onRefresh()
     }, `已切换交易通道至 ${modes[targetMode]}`)
   }
@@ -134,7 +163,7 @@ export function IntegrationsPanel({ api, onRefresh }: { api: Api; onRefresh: () 
     const form = target === 'demo' ? demoForm : liveForm
     void runAction(async () => {
       const updated = await api<IntegrationsView>('/integrations/okx', payload('PATCH', { [target]: form }))
-      syncFromIntegrations(updated)
+      setData(prev => prev && {...prev, okx:updated.okx})
       if (target === 'demo') setDemoForm({ api_key: '', api_secret: '', passphrase: '' })
       else setLiveForm({ api_key: '', api_secret: '', passphrase: '' })
       onRefresh()
@@ -147,7 +176,9 @@ export function IntegrationsPanel({ api, onRefresh }: { api: Api; onRefresh: () 
         '/integrations/okx',
         payload('PATCH', target === 'demo' ? { clear_demo: true } : { clear_live: true }),
       )
-      syncFromIntegrations(updated)
+      setData(prev => prev && {...prev, okx:updated.okx})
+      if (target === 'demo') setDemoForm({ api_key: '', api_secret: '', passphrase: '' })
+      else setLiveForm({ api_key: '', api_secret: '', passphrase: '' })
       setOkxTests(prev => ({ ...prev, [target]: undefined }))
       onRefresh()
     }, `已清空 OKX ${target === 'demo' ? '模拟盘' : '实盘'}凭证`)
@@ -155,7 +186,8 @@ export function IntegrationsPanel({ api, onRefresh }: { api: Api; onRefresh: () 
 
   function testSlot(target: 'demo' | 'live') {
     void runAction(async () => {
-      const result = await api<OkxTestResult>('/integrations/okx/test', payload('POST', { target }))
+      const draft = target === 'demo' ? demoForm : liveForm
+      const result = await api<OkxTestResult>('/integrations/okx/test', payload('POST', {target, ...draft}))
       setOkxTests(prev => ({ ...prev, [target]: result }))
       setFeedback({ message: result.ok ? `OKX ${target === 'demo' ? '模拟盘' : '实盘'}连接正常` : result.detail, error: !result.ok })
     })
@@ -174,7 +206,8 @@ export function IntegrationsPanel({ api, onRefresh }: { api: Api; onRefresh: () 
         base_url: provider === 'openai_compatible' ? baseUrl : '',
         api_key: aiApiKey || null,
         agy_binary_path: agyBinaryPath,
-        timeout_seconds: Number(timeoutSeconds) || 45,
+        timeout_seconds: timeoutSeconds,
+        decision_timeout_seconds: decisionTimeout, tool_timeout_seconds: toolTimeout,
         execution_mode: executionMode,
         allow_live_auto: allowLiveAuto,
         ai_risk_gate_enabled: aiRiskGateEnabled,
@@ -187,7 +220,8 @@ export function IntegrationsPanel({ api, onRefresh }: { api: Api; onRefresh: () 
   function clearAiKey() {
     void runAction(async () => {
       const updated = await api<IntegrationsView>('/integrations/ai', payload('PATCH', { clear_api_key: true }))
-      syncFromIntegrations(updated)
+      setData(prev => prev && {...prev, ai:updated.ai})
+      setAiApiKey('')
       onRefresh()
     }, '已清空已保存的 AI API Key')
   }
@@ -199,7 +233,6 @@ export function IntegrationsPanel({ api, onRefresh }: { api: Api; onRefresh: () 
     setEffort(next === data?.ai.provider ? data.ai.reasoning_effort ?? 'auto' : 'auto')
     setBaseUrl(next === data?.ai.provider ? data.ai.base_url : '')
     setAiApiKey('')
-    setAiTest(undefined)
   }
 
   function updateVoter(index: number, fields: Partial<Voter>) {
@@ -213,19 +246,25 @@ export function IntegrationsPanel({ api, onRefresh }: { api: Api; onRefresh: () 
         agy_binary_path: agyBinaryPath, timeout_seconds: timeoutSeconds,
       }
       const result = await api<AiTestResult>('/integrations/ai/test', payload('POST', draft))
-      setAiTest(result)
-
+      const who = isBackup ? '备用模型' : voter ? '评审模型' : '主模型'
+      setFeedback({message:who+(result.ok ? '测试通过 · '+result.model+' · '+result.latency_ms+' ms · '+result.reply_preview :
+        '测试失败 · '+result.detail),error:!result.ok})
     })
   }
 
+  const reserveTimeout = backup ? backup.timeout_seconds ?? 30 : 0
+  const voteTimeout = voting ? Math.max(0,...voters.map(v=>v.timeout_seconds ?? 30)) * (reviewMode==='strict'?2:1) : 0
+  const autoBudget = 30 + 5*Math.max(timeoutSeconds,reserveTimeout) + Math.min(timeoutSeconds,reserveTimeout) + 4*toolTimeout + voteTimeout
   const demoTest = okxTests.demo
   const liveTest = okxTests.live
 
   return (
     <div className="integration-stack">
-      {feedback && <p className={`notice ${feedback.error ? 'error' : 'green'}`} role={feedback.error ? 'alert' : 'status'}>{feedback.message}</p>}
+      {feedback && <div className={'notice toast '+(feedback.error?'error':'green')} role={feedback.error?'alert':'status'}>
+        <span>{feedback.message}</span><button type="button" aria-label="关闭提示" onClick={()=>setFeedback(undefined)}>×</button></div>}
+      {dirty && <small className="yellow">有未保存的设置，请在对应区域保存。</small>}
 
-      <ProviderAccounts api={api} app={modalApp} onRefresh={onRefresh} onDisconnect={()=>setModalEnabled(false)}/>
+      <ProviderAccounts api={api} app={modalApp} onRefresh={onRefresh} onDisconnect={()=>{setModalEnabled(false);setData(prev=>prev && {...prev,modal_enabled:false})}}/>
       <section className="panel" aria-labelledby="okx-integration-title">
         <div className="section-head">
           <div>
@@ -273,13 +312,14 @@ export function IntegrationsPanel({ api, onRefresh }: { api: Api; onRefresh: () 
           </div>
         )}
 
+        <small>测试优先使用当前输入，空白字段沿用对应通道的凭证。测试不会保存密钥或切换通道。</small>
         <div className="integration-grid">
           <article className="strategy">
             <div className="section-head">
               <h3>OKX 模拟盘 API Key</h3>
               <span className={`tag ${data?.okx.demo.configured ? 'green' : ''}`}>{data ? sourceLabel[data.okx.demo.source] : '—'}</span>
             </div>
-            <form onSubmit={e => saveSlot('demo', e)}>
+            <form onChange={()=>setOkxTests(prev=>({...prev,demo:undefined}))} onSubmit={e => saveSlot('demo', e)}>
               <label>
                 模拟盘 API Key
                 <input type="password" name="demo_api_key" value={demoForm.api_key} onChange={e => setDemoForm(s => ({ ...s, api_key: e.target.value }))} placeholder={data?.okx.demo.api_key_masked || '填写 OKX 模拟盘 API Key'} />
@@ -294,7 +334,7 @@ export function IntegrationsPanel({ api, onRefresh }: { api: Api; onRefresh: () 
               </label>
               <div className="risk-actions">
                 <button className="primary" type="submit" disabled={busy}>保存模拟盘密钥</button>
-                <button type="button" disabled={busy || !data?.okx.demo.configured} onClick={() => testSlot('demo')}>测试模拟盘连接</button>
+                <button type="button" disabled={busy || (!demoDraft && !data?.okx.demo.configured)} onClick={() => testSlot('demo')}>测试模拟盘连接</button>
                 <button type="button" disabled={busy} onClick={() => clearSlot('demo')}>清空</button>
               </div>
             </form>
@@ -312,7 +352,7 @@ export function IntegrationsPanel({ api, onRefresh }: { api: Api; onRefresh: () 
               <h3>OKX 实盘 API Key</h3>
               <span className={`tag ${data?.okx.live.configured ? 'green' : ''}`}>{data ? sourceLabel[data.okx.live.source] : '—'}</span>
             </div>
-            <form onSubmit={e => saveSlot('live', e)}>
+            <form onChange={()=>setOkxTests(prev=>({...prev,live:undefined}))} onSubmit={e => saveSlot('live', e)}>
               <label>
                 实盘 API Key
                 <input type="password" name="live_api_key" value={liveForm.api_key} onChange={e => setLiveForm(s => ({ ...s, api_key: e.target.value }))} placeholder={data?.okx.live.api_key_masked || '填写 OKX 实盘 API Key'} />
@@ -327,7 +367,7 @@ export function IntegrationsPanel({ api, onRefresh }: { api: Api; onRefresh: () 
               </label>
               <div className="risk-actions">
                 <button className="primary" type="submit" disabled={busy}>保存实盘密钥</button>
-                <button type="button" disabled={busy || !data?.okx.live.configured} onClick={() => testSlot('live')}>测试实盘连接</button>
+                <button type="button" disabled={busy || (!liveDraft && !data?.okx.live.configured)} onClick={() => testSlot('live')}>测试实盘连接</button>
                 <button type="button" disabled={busy} onClick={() => clearSlot('live')}>清空</button>
               </div>
             </form>
@@ -373,7 +413,7 @@ export function IntegrationsPanel({ api, onRefresh }: { api: Api; onRefresh: () 
             {provider === 'openai_compatible' && (
               <label>
                 Base URL
-                <input value={baseUrl} onChange={e => {setBaseUrl(e.target.value); setAiApiKey(''); setAiTest(undefined)}} placeholder="留空使用 OpenAI 官方 Responses" />
+                <input value={baseUrl} onChange={e => {setBaseUrl(e.target.value); setAiApiKey('')}} placeholder="留空使用 OpenAI 官方 Responses" />
               </label>
             )}
             <label>
@@ -386,8 +426,14 @@ export function IntegrationsPanel({ api, onRefresh }: { api: Api; onRefresh: () 
             </label>
             <EffortSelect provider={provider} model={model} value={effort} label="主模型思维强度" onChange={setEffort}/>
             <label>
-              超时时间（秒）
-              <input type="number" min={5} max={180} value={timeoutSeconds} onChange={e => setTimeoutSeconds(Number(e.target.value))} />
+              主模型单次超时（秒）
+              <input type="number" required min={5} max={600} value={timeoutSeconds || ''} onChange={e => setTimeoutSeconds(Number(e.target.value))} />
+            </label>
+            <label>压测或回放单次超时（秒）
+              <input type="number" required min={5} max={300} value={toolTimeout || ''} onChange={e=>setToolTimeout(Number(e.target.value))}/>
+            </label>
+            <label>整轮超时（秒，0 为自动）
+              <input type="number" required min={0} max={7200} value={decisionTimeout} onChange={e=>setDecisionTimeout(Number(e.target.value))}/>
             </label>
           </div>
 
@@ -430,6 +476,8 @@ export function IntegrationsPanel({ api, onRefresh }: { api: Api; onRefresh: () 
               {backup.provider === 'openai_compatible' && <label>备用 Base URL<input value={backup.base_url} placeholder="留空使用官方接口"
                 onChange={e => setBackup({...backup,base_url:e.target.value,api_key:'',api_key_masked:''})}/></label>}
               {backup.provider === 'agy_cli' && <label>备用 agy 路径<input value={backup.agy_binary_path || 'agy'} onChange={e => setBackup({...backup,agy_binary_path:e.target.value})}/></label>}
+              <label>备用单次超时（秒）<input type="number" required min={5} max={600} value={reserveTimeout || ''}
+                onChange={e=>setBackup({...backup,timeout_seconds:Number(e.target.value)})}/></label>
               <label>备用 Key<input type="password" value={backup.api_key || ''} placeholder={backup.api_key_masked} onChange={e => setBackup({...backup,api_key:e.target.value})}/></label>
               <button type="button" disabled={busy} onClick={() => testAi(backup,true)}>测试备用</button>
               <button type="button" onClick={() => setBackup(undefined)}>移除备用</button>
@@ -453,6 +501,8 @@ export function IntegrationsPanel({ api, onRefresh }: { api: Api; onRefresh: () 
               <EffortSelect {...v} label={'评审 '+(i+1)+' 思维强度'} value={v.reasoning_effort} onChange={level=>updateVoter(i,{reasoning_effort:level})}/>
               {v.provider === 'openai_compatible' && <label>评审 Base URL {i+1}<input value={v.base_url} placeholder="留空使用官方接口" onChange={e => updateVoter(i,{base_url:e.target.value,api_key:'',api_key_masked:''})}/></label>}
               {v.provider === 'agy_cli' && <label>评审 agy 路径<input value={v.agy_binary_path || 'agy'} onChange={e => updateVoter(i,{agy_binary_path:e.target.value})}/></label>}
+              <label>评审 {i+1} 单次超时（秒）<input type="number" required min={5} max={600} value={(v.timeout_seconds ?? 30) || ''}
+                onChange={e=>updateVoter(i,{timeout_seconds:Number(e.target.value)})}/></label>
               <label>评审 Key {i+1}<input type="password" value={v.api_key || ''} placeholder={v.api_key_masked} onChange={e => updateVoter(i,{api_key:e.target.value})}/></label>
               <button type="button" disabled={busy} onClick={() => testAi(v)}>测试评审 {i+1}</button>
               <button type="button" onClick={() => setVoters(voters.filter((_,j) => j !== i))}>移除</button>
@@ -470,6 +520,9 @@ export function IntegrationsPanel({ api, onRefresh }: { api: Api; onRefresh: () 
             <small>在顶部登录 Modal 并检查应用后开启。止损始终在本地与交易所执行。</small>
           </div>
 
+          <small>选币上限 {decisionTimeout || autoBudget} 秒 · 持仓复评上限 {decisionTimeout || 30+timeoutSeconds+reserveTimeout+voteTimeout} 秒。
+            {decisionTimeout ? '整轮上限到达时将中止当前步骤。' : '自动预算包含最多五轮模型调用、一次备用切换、压测及回放、并行评审和 30 秒数据准备时间。'}
+            手动刷新行情另计，最长 120 秒。高思维强度可调长各模型单次上限。</small>
           <div className="risk-actions">
             <button className="primary" type="submit" disabled={busy || (voting && voters.length < (reviewMode==='strict'?2:1))}>保存 AI 配置</button>
             <button type="button" disabled={busy} onClick={() => testAi()}>测试 AI 连通性</button>
@@ -477,13 +530,8 @@ export function IntegrationsPanel({ api, onRefresh }: { api: Api; onRefresh: () 
           </div>
         </form>
 
-        {aiTest && (
-          <p className={aiTest.ok ? 'green' : 'error'}>
-            {aiTest.ok ? `AI 测试通过 (${aiTest.provider}/${aiTest.model}, ${aiTest.latency_ms}ms)：${aiTest.reply_preview}` : `AI 测试失败：${aiTest.detail}`}
-          </p>
-        )}
       </section>
-      <LimitsPanel api={api} onRefresh={onRefresh}/>
+      <LimitsPanel api={api} onRefresh={onRefresh} onDirtyChange={setLimitsDirty} feedback={setFeedback}/>
     </div>
   )
 }

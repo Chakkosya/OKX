@@ -296,12 +296,16 @@ def remote_map(app, name, jobs, credentials=None):
 
 async def batch(jobs, *, app="", history=None, meter=None):
     name = "simulate_trade_plan_batch" if history is None else "replay_trade_plan_history"
+    fallback = {}
     if app and (not meter or meter.available()):
         try:
             credentials = meter.t.store.modal_credentials() if meter else None
             options = {"credentials": credentials} if credentials else {}
             rows = await asyncio.wait_for(asyncio.to_thread(remote_map, app, name, jobs, **options), 8)
-        except Exception:
+        except Exception as exc:
+            if isinstance(exc, TimeoutError):
+                stage = "压测" if history is None else "回放"
+                fallback["fallback_reason"] = f"Modal {stage}超时（8 秒），已转本地计算"
             if meter:
                 meter.record([], failed=True)
         else:
@@ -310,7 +314,7 @@ async def batch(jobs, *, app="", history=None, meter=None):
             return [dict(r, engine="modal") for r in rows]
     def local():
         data = history() if callable(history) else history
-        return [dict(simulate(j) if history is None else replay(j, data), engine="local_fallback") for j in jobs]
+        return [dict(simulate(j) if history is None else replay(j, data), engine="local_fallback", **fallback) for j in jobs]
     return await asyncio.to_thread(local)
 
 

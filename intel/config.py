@@ -64,10 +64,21 @@ class Notifications(BaseModel):
     feishu_webhook_url: str = ""
     dingtalk_webhook_url: str = ""
     generic_webhook_url: str = ""
+    notify_on_open: bool = True
+    notify_on_close: bool = True
+    notify_on_position: bool = True
+    notify_on_approval: bool = True
+    notify_on_circuit_breaker: bool = True
+    notify_on_error: bool = True
     notify_on_red_light: bool = True
     notify_on_depeg: bool = True
     notify_on_black_swan: bool = True
     notify_on_signal: bool = False
+
+    @property
+    def channels(self) -> list[str]:
+        return [channel for channel, field in SECRET_FIELDS.items()
+                if getattr(self, field) and (channel != "telegram" or self.telegram_chat_id.strip())]
 
     @field_validator("feishu_webhook_url", "dingtalk_webhook_url", "generic_webhook_url")
     @classmethod

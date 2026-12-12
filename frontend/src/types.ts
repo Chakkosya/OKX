@@ -3,6 +3,7 @@ export type AiProvider = 'agy_cli' | 'gemini_api' | 'openai_compatible'
 export type Effort = 'auto' | 'none' | 'minimal' | 'low' | 'medium' | 'high' | 'xhigh' | 'max'
 export type AiExecutionMode = 'advisory' | 'auto'
 
+export const channelNames: Record<string,string> = {telegram:'Telegram',feishu:'飞书',dingtalk:'钉钉',generic:'通用 Webhook'}
 export const modes = { paper: '本地 Paper', shadow: '影子 Shadow', okx_demo: 'OKX 模拟盘', okx_live: 'OKX 实盘' }
 
 export interface Account {
@@ -35,8 +36,19 @@ interface Position {
   breakeven_protected: boolean
 }
 
+interface TimeoutBudget {
+  total:number; primary:number; backup:number; tool:number; rounds:number; voters:number[]
+}
+
 export interface Monitor {
-  running?: {audit_id:string;stage:string;source:string}
+  setup?: {mode:TradingMode;channel_configured:boolean;ai_configured:boolean;auto_wake:boolean;allow_live_auto:boolean;notifications_enabled:boolean;channels:string[];trading_alerts:boolean}
+  market?: {
+    fresh:boolean;external:boolean;headlines?:string[];selection:{threshold?:number;freshness_limit?:number;core_gaps?:string[]}
+    macro:{macro_blackout_active?:boolean;next_event?:{title:string;timestamp:string;hours_until:number}}
+    stablecoins:{status?:string;usdt_price?:number;usdc_price?:number;max_deviation_pct?:number;threshold_pct?:number}
+    ranking:{symbol:string;direction?:string;calibrated_confidence:number;selected?:boolean;filter_note_zh?:string}[]
+  }
+  running?: {audit_id:string;stage:string;source:string;timeout_budget?:TimeoutBudget}
   filtered?: Record<string, number>
   shadow_run?:{continuous:number;seconds:number;interruptions:number;fresh:boolean;rest_samples:number}
   busy: boolean
@@ -94,6 +106,7 @@ export interface ModalLoginView {
 }
 
 export interface IntegrationsView {
+  decision_timeout_seconds:number; tool_timeout_seconds:number
   confidence_threshold:number; strategy_prompt:string; default_strategy_prompt:string; external_intel:boolean
   backup?: Voter
   review_mode: 'balanced'|'strict'
@@ -166,6 +179,7 @@ interface Budget {
 }
 
 interface Stress {
+  fallback_reason?:string
   fill_prob?: number; partial_fill_prob?: number; unit_ev?: string; rejected?: string
   notional_usdt: string; paths: number
   engine: string; expected_value_usdt: string; cvar_99_usdt: string; hit_sl_prob: number
@@ -173,6 +187,7 @@ interface Stress {
 }
 
 export interface Decision {
+  timeout_budget?:TimeoutBudget;failover_reason?:string;failure_at?:string
   audit_id?: string; source?:'automatic'|'review'|'manual'; provider?:string; model_called?:boolean; reasoning_effort?:Effort
   latency_ms?:number; stage?:string; proposal_id?:string; plan_status?:string; cancel_reason?:string
   events?: {at:number;detail:string}[]
@@ -191,7 +206,7 @@ export interface Decision {
   }
   budget_preview?: Budget
   stress?: Stress
-  replay?: { samples_15m?:number; own_samples?:number; windows?: {start:number;train:number;test:number;train_mean:string;test_mean:string}[]; engine: string; sample_size: number; win_rate: number; payoff_ratio: string; max_drawdown_pct: string }
+  replay?: { fallback_reason?:string; samples_15m?:number; own_samples?:number; windows?: {start:number;train:number;test:number;train_mean:string;test_mean:string}[]; engine: string; sample_size: number; win_rate: number; payoff_ratio: string; max_drawdown_pct: string }
   votes: {role?:string;effort?:Effort;model: string; approve: boolean; reason: string}[]
   tools: { tool: string; args: {instrument?: string}; result: Stress | {symbol:string; score:string}[] }[]
 }

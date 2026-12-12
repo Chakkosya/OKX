@@ -27,17 +27,17 @@ class Runtime:
         self.holdings = {}
         self.holdings_at = 0
 
-    def alert(self, text):
+    def alert(self, text, event="error"):
         now = time.monotonic()
         if now - self.last_alert.get(text, -60) >= 60:
             self.last_alert[text] = now
-            self.messages.put_nowait(text)
+            self.messages.put_nowait((event, text))
 
     async def notify(self):
         while True:
-            message = await self.messages.get()
+            event, message = await self.messages.get()
             settings = self.intel.store.config().notifications
-            if settings.enabled:
+            if settings.enabled and getattr(settings, "notify_on_" + event):
                 async with httpx.AsyncClient(timeout=5) as http:
                     await send_notifications(http, settings, message)
 
@@ -169,6 +169,7 @@ class Runtime:
                     await self.rest_marks()
             except (TradingError, OSError, httpx.HTTPError, ValueError, KeyError) as error:
                 t.last_error = str(error) if isinstance(error, TradingError) else "交易或行情通道暂不可用"
+                self.alert(t.last_error)
                 t.changed()
             await asyncio.sleep(2)
 
@@ -187,6 +188,7 @@ class Runtime:
     async def scan(self):
         t = self.t
         while True:
+            started = time.monotonic()
             try:
                 self.scan_requested.clear()
                 if t.settings.ai_context_url:
@@ -199,9 +201,10 @@ class Runtime:
                 if t.settings.ai_context_url or t.intel_context == self.intel.ai_context:
                     await self.refresh_holdings()
             except Exception as exc:
-                log.warning("Intel scan failed: %s", type(exc).__name__)
                 if self.auto:
-                    self.trader.scan_failure(exc)
+                    self.trader.scan_failure(exc, started)
+                else:
+                    log.warning("Intel scan failed: %s", type(exc).__name__)
             try:
                 await asyncio.wait_for(self.scan_requested.wait(), timeout=30)
             except TimeoutError:
