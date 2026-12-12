@@ -7,9 +7,10 @@ from pydantic import BaseModel, Field, SecretStr
 
 from backend.auth import COOKIE, origin_allowed, require_auth
 from backend.integrations.agy_login import AgyLoginManager
+from backend.integrations.modal_login import check_modal_app
 from backend.integrations.ai_engine import AiEngine, validate_openai_base_url
-from backend.integrations.ai_trader import AiTraderService
-from backend.integrations.store import AiConfig, IntegrationStore, is_blank_or_masked
+from backend.integrations.ai_trader import AiTraderService, DEFAULT_STRATEGY_PROMPT
+from backend.integrations.store import AiConfig, IntegrationStore, ReasoningEffort, is_blank_or_masked
 from backend.integrations.ai_engine import resolve_agy_binary
 from backend.okx.models import Money, Order
 from backend.risk import RiskPatch
@@ -56,6 +57,7 @@ class OkxModeRequest(BaseModel):
 class VoterPatch(BaseModel):
     provider: Literal["agy_cli", "gemini_api", "openai_compatible"]
     model: str
+    reasoning_effort: ReasoningEffort = "auto"
     base_url: str = ""
     api_key: SecretStr | None = None
     agy_binary_path: str = "agy"
@@ -66,6 +68,7 @@ class VoterPatch(BaseModel):
 class AiIntegrationsPatch(BaseModel):
     provider: Literal["agy_cli", "gemini_api", "openai_compatible"] | None = None
     model: str | None = None
+    reasoning_effort: ReasoningEffort | None = None
     base_url: str | None = None
     api_key: SecretStr | None = None
     clear_api_key: bool = False
@@ -81,6 +84,8 @@ class AiIntegrationsPatch(BaseModel):
     review_mode: Literal["balanced", "strict"] | None = None
     modal_budget_usd: float | None = Field(None, gt=0, allow_inf_nan=False)
     voters: list[VoterPatch] | None = Field(None, max_length=4)
+    confidence_threshold: float | None = Field(None, ge=0, le=1)
+    strategy_prompt: str | None = Field(None, max_length=6000)
     modal_enabled: bool | None = None
     modal_app: str | None = Field(None, pattern="^[a-zA-Z0-9_-]{1,64}$")
 
@@ -90,6 +95,7 @@ class AgySubmitRequest(BaseModel):
 
 
 class AiAnalyzeRequest(BaseModel):
+    background: bool = False
     instruction: str = ""
     auto_execute: bool = False
 
@@ -188,7 +194,12 @@ def backtest(body: BacktestRequest) -> Comparison:
 
 def _integrations_snapshot(store: IntegrationStore, service: TradingService) -> dict:
     agy_installed = resolve_agy_binary(store.state.ai.agy_binary_path) is not None
-    return store.public_view(active_mode=service.mode, agy_installed=agy_installed)
+    view = store.public_view(active_mode=service.mode, agy_installed=agy_installed)
+    view["default_strategy_prompt"] = DEFAULT_STRATEGY_PROMPT
+    view["external_intel"] = bool(service.settings.ai_context_url)
+    if service.runtime:
+        view["confidence_threshold"] = service.runtime.intel.store.config().min_confidence_threshold
+    return view
 
 
 def _slot_dict(slot: OkxSlotPatch | None) -> dict[str, str | None] | None:
@@ -265,13 +276,19 @@ async def patch_ai_integrations(
     voters = None
     if body.voters is not None:
         voters = [engine_config(v, store) for v in body.voters]
+    backup = engine_config(body.backup, store, backup=True) if body.backup else None
+    if body.confidence_threshold is not None and not service.settings.ai_context_url:
+        intel = service.runtime.intel
+        if body.confidence_threshold != intel.store.config().min_confidence_threshold:
+            await intel.update_config({"min_confidence_threshold": body.confidence_threshold, "preset": "custom"})
+            service.raw = await service.context()
     store.update_ai(
-        backup=engine_config(body.backup, store, backup=True) if body.backup else None,
+        backup=backup,
         clear_backup=body.clear_backup, review_mode=body.review_mode, modal_budget_usd=body.modal_budget_usd,
         voters=voters, auto_wake=body.auto_wake, voting=body.voting, modal_enabled=body.modal_enabled,
-        modal_app=body.modal_app,
+        modal_app=body.modal_app, strategy_prompt=body.strategy_prompt,
         provider=body.provider,
-        model=body.model,
+        model=body.model, reasoning_effort=body.reasoning_effort,
         base_url=validated_base_url,
         api_key=body.api_key.get_secret_value() if body.api_key is not None else None,
         clear_api_key=body.clear_api_key,
@@ -298,6 +315,7 @@ def engine_config(body, store, *, primary=False, backup=False):
     if is_blank_or_masked(key) and (old.provider, old.base_url) == (body.provider, url):
         key = old.api_key
     return AiConfig(provider=body.provider, base_url=url, model=body.model.strip(), api_key=key,
+                    reasoning_effort=body.reasoning_effort,
                     timeout_seconds=body.timeout_seconds, agy_binary_path=body.agy_binary_path)
 
 
@@ -360,6 +378,49 @@ async def agy_login_submit(
 @protected.post("/integrations/ai/agy-login/cancel")
 async def agy_login_cancel(manager: AgyLoginManager = Depends(agy_login_manager)):
     return await manager.cancel()
+
+
+@protected.get("/integrations/modal/status")
+async def modal_status(request: Request):
+    return request.app.state.modal_login.view()
+
+
+@protected.post("/integrations/modal/login")
+async def modal_login(request: Request):
+    return await request.app.state.modal_login.start()
+
+
+class ModalToken(BaseModel):
+    token_id: SecretStr
+    token_secret: SecretStr
+
+
+@protected.post("/integrations/modal/token")
+async def modal_token(body: ModalToken, request: Request):
+    return await request.app.state.modal_login.set_token(body.token_id.get_secret_value().strip(),
+                                                         body.token_secret.get_secret_value().strip())
+
+
+@protected.post("/integrations/modal/cancel")
+async def cancel_modal(request: Request):
+    return await request.app.state.modal_login.cancel()
+
+
+@protected.post("/integrations/modal/disconnect")
+async def disconnect_modal(request: Request):
+    return await request.app.state.modal_login.disconnect()
+
+
+class ModalCheck(BaseModel):
+    app: str = Field(pattern="^[a-zA-Z0-9_-]{1,64}$")
+
+
+@protected.post("/integrations/modal/test")
+async def test_modal(body: ModalCheck, store: IntegrationStore = Depends(integration_store)):
+    try:
+        return await asyncio.wait_for(asyncio.to_thread(check_modal_app, store, body.app), timeout=15)
+    except TimeoutError:
+        return dict(ok=False, detail="检查 Modal 应用超时，请检查网络和工作区")
 
 
 class ProtectionRequest(BaseModel):
@@ -433,16 +494,15 @@ async def journal(service: TradingService = Depends(trading)):
 
 @protected.post("/ai/analyze")
 async def ai_analyze(
-    body: AiAnalyzeRequest,
+    body: AiAnalyzeRequest, response: Response,
     trader: AiTraderService = Depends(ai_trader_dep),
 ):
     t = trader.trading
     if body.auto_execute:
         t.ensure_can_trade()
-    if t.runtime and not t.settings.ai_context_url and t.intel_context == t.runtime.intel.ai_context:
-        await t.runtime.intel.refresh(scheduled=True)
-        t.raw = await t.context()
-    return await trader.analyze(body.instruction, auto_execute=body.auto_execute)
+    if body.background:
+        response.status_code = 202
+    return await trader.analyze(body.instruction, auto_execute=body.auto_execute, manual=True, background=body.background)
 
 
 @protected.post("/ai/proposals/{proposal_id}/execute")
@@ -451,6 +511,12 @@ async def ai_execute_proposal(
     trader: AiTraderService = Depends(ai_trader_dep),
 ):
     return await trader.execute_proposal(proposal_id)
+
+
+@protected.get("/ai/logs")
+async def ai_logs(kind: Literal["all", "automatic", "manual", "review", "closed", "errors"] = "all",
+                  q: str = "", offset: int = 0, trader: AiTraderService = Depends(ai_trader_dep)):
+    return trader.logs(kind, q.strip(), max(0, offset))
 
 
 @protected.get("/ai/history")

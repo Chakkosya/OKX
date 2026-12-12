@@ -3,8 +3,7 @@ import { payload, type Api } from './api'
 import {
   number, modes, type Voter,
 
-  type AgySessionView,
-  type AgyStatusView,
+  type Effort,
   type AiExecutionMode,
   type AiProvider,
   type AiTestResult,
@@ -13,13 +12,26 @@ import {
   type TradingMode,
 } from './types'
 
+import { ProviderAccounts } from './ProviderAccounts'
 import { LimitsPanel } from './LimitsPanel'
 
 const sourceLabel = { ui: '控制台已保存', env: '来自 .env', none: '未配置' } as const
 
+const effortLabels = { auto:'模型默认',none:'关闭',minimal:'极低',low:'低',medium:'中',high:'高',xhigh:'极高',max:'最高' }
+
+function EffortSelect({provider,model,value,onChange,label}:{provider:AiProvider;model:string;value?:Effort;onChange:(level:Effort)=>void;label:string}) {
+  const choices:Effort[] = provider === 'agy_cli' ? ['auto','none','low','medium','high','xhigh','max'] :
+    provider === 'gemini_api' ? (!model || model.startsWith('gemini-2.5')) && (!model || model.includes('flash')) ?
+      ['auto','none','low','medium','high'] : model.includes('flash') ? ['auto','minimal','low','medium','high'] :
+      ['auto','low','medium','high'] : ['auto','none','minimal','low','medium','high','xhigh','max']
+  return <label>{label}<select value={value ?? 'auto'} onChange={e=>onChange(e.target.value as Effort)}>
+    {choices.map(level=><option key={level} value={level}>{effortLabels[level]}{level==='auto'?'':' · '+level}</option>)}
+  </select></label>
+}
+
 export function IntegrationsPanel({ api, onRefresh }: { api: Api; onRefresh: () => void }) {
   const [data, setData] = useState<IntegrationsView>()
-  const [agyStatus, setAgyStatus] = useState<AgyStatusView>()
+
   const [busy, setBusy] = useState(false)
   const [feedback, setFeedback] = useState<{ message: string; error: boolean }>()
   const [okxTests, setOkxTests] = useState<Partial<Record<'demo' | 'live', OkxTestResult>>>({})
@@ -48,7 +60,9 @@ export function IntegrationsPanel({ api, onRefresh }: { api: Api; onRefresh: () 
   const [reviewMode, setReviewMode] = useState<'balanced'|'strict'>('balanced')
   const [voting, setVoting] = useState(false)
   const [voters, setVoters] = useState<Voter[]>([])
-  const [authCode, setAuthCode] = useState('')
+  const [effort,setEffort] = useState<Effort>('auto')
+  const [prompt,setPrompt] = useState('')
+  const [threshold,setThreshold] = useState('62')
 
   const syncFromIntegrations = useCallback((view: IntegrationsView) => {
     setData(view)
@@ -62,6 +76,9 @@ export function IntegrationsPanel({ api, onRefresh }: { api: Api; onRefresh: () 
     setModalApp(view.modal_app)
     setProvider(view.ai.provider)
     setModel(view.ai.model)
+    setEffort(view.ai.reasoning_effort ?? 'auto')
+    setPrompt(view.strategy_prompt || view.default_strategy_prompt || '')
+    setThreshold(String(Number(((view.confidence_threshold ?? .62)*100).toFixed(4))))
     setBaseUrl(view.ai.base_url)
     setAgyBinaryPath(view.ai.agy_binary_path)
     setTimeoutSeconds(view.ai.timeout_seconds)
@@ -72,21 +89,8 @@ export function IntegrationsPanel({ api, onRefresh }: { api: Api; onRefresh: () 
   }, [])
 
   const loadAll = useCallback(async () => {
-    const [viewRes, agyRes] = await Promise.allSettled([
-      api<IntegrationsView>('/integrations'),
-      api<AgyStatusView>('/integrations/ai/agy-status'),
-    ])
-    if (viewRes.status === 'fulfilled') {
-      syncFromIntegrations(viewRes.value)
-    } else {
-      setFeedback({
-        message: viewRes.reason instanceof Error ? viewRes.reason.message : '读取接入配置失败',
-        error: true,
-      })
-    }
-    if (agyRes.status === 'fulfilled') {
-      setAgyStatus(agyRes.value)
-    }
+    try { syncFromIntegrations(await api<IntegrationsView>('/integrations')) }
+    catch (error) { setFeedback({message:(error as Error).message,error:true}) }
   }, [api, syncFromIntegrations])
 
   useEffect(() => {
@@ -164,7 +168,9 @@ export function IntegrationsPanel({ api, onRefresh }: { api: Api; onRefresh: () 
         provider,
         voting, voters, backup, clear_backup: !backup, review_mode:reviewMode, modal_budget_usd:Number(budget),
         auto_wake:autoWake, modal_app:modalApp, modal_enabled:modalEnabled,
-        model,
+        model, reasoning_effort:effort,
+        strategy_prompt:prompt.trim() === data?.default_strategy_prompt ? '' : prompt.trim(),
+        confidence_threshold:data?.external_intel ? undefined : Number(threshold)/100,
         base_url: provider === 'openai_compatible' ? baseUrl : '',
         api_key: aiApiKey || null,
         agy_binary_path: agyBinaryPath,
@@ -174,8 +180,6 @@ export function IntegrationsPanel({ api, onRefresh }: { api: Api; onRefresh: () 
         ai_risk_gate_enabled: aiRiskGateEnabled,
       }))
       syncFromIntegrations(updated)
-      const nextAgy = await api<AgyStatusView>('/integrations/ai/agy-status')
-      setAgyStatus(nextAgy)
       onRefresh()
     }, '已保存 AI 引擎与风控联动配置')
   }
@@ -192,6 +196,7 @@ export function IntegrationsPanel({ api, onRefresh }: { api: Api; onRefresh: () 
     if (next === provider) return
     setProvider(next)
     setModel(next === data?.ai.provider ? data.ai.model : '')
+    setEffort(next === data?.ai.provider ? data.ai.reasoning_effort ?? 'auto' : 'auto')
     setBaseUrl(next === data?.ai.provider ? data.ai.base_url : '')
     setAiApiKey('')
     setAiTest(undefined)
@@ -204,45 +209,13 @@ export function IntegrationsPanel({ api, onRefresh }: { api: Api; onRefresh: () 
   function testAi(voter?: Voter, isBackup=false) {
     void runAction(async () => {
       const draft = voter ? {...voter, primary:false, backup:isBackup} : {
-        provider, model, base_url: baseUrl, api_key: aiApiKey || null,
+        provider, model, reasoning_effort:effort, base_url: baseUrl, api_key: aiApiKey || null,
         agy_binary_path: agyBinaryPath, timeout_seconds: timeoutSeconds,
       }
       const result = await api<AiTestResult>('/integrations/ai/test', payload('POST', draft))
       setAiTest(result)
 
     })
-  }
-
-  function startAgyLogin() {
-    void runAction(async () => {
-      const session = await api<AgySessionView>('/integrations/ai/agy-login/start', { method: 'POST' })
-      setAgyStatus(prev => (prev ? { ...prev, session } : prev))
-    }, '已启动 agy 官方登录引导')
-  }
-
-  function refreshAgyStatus() {
-    void runAction(async () => {
-      const nextAgy = await api<AgyStatusView>('/integrations/ai/agy-status')
-      setAgyStatus(nextAgy)
-    })
-  }
-
-  function submitAgyCode(event: FormEvent) {
-    event.preventDefault()
-    void runAction(async () => {
-      const session = await api<AgySessionView>('/integrations/ai/agy-login/submit', payload('POST', { code: authCode }))
-      setAuthCode('')
-      const nextAgy = await api<AgyStatusView>('/integrations/ai/agy-status')
-      setAgyStatus({ ...nextAgy, session })
-      onRefresh()
-    }, '已提交授权码')
-  }
-
-  function cancelAgyLogin() {
-    void runAction(async () => {
-      const session = await api<AgySessionView>('/integrations/ai/agy-login/cancel', { method: 'POST' })
-      setAgyStatus(prev => (prev ? { ...prev, session } : prev))
-    }, '已取消 agy 登录会话')
   }
 
   const demoTest = okxTests.demo
@@ -252,6 +225,7 @@ export function IntegrationsPanel({ api, onRefresh }: { api: Api; onRefresh: () 
     <div className="integration-stack">
       {feedback && <p className={`notice ${feedback.error ? 'error' : 'green'}`} role={feedback.error ? 'alert' : 'status'}>{feedback.message}</p>}
 
+      <ProviderAccounts api={api} app={modalApp} onRefresh={onRefresh} onDisconnect={()=>setModalEnabled(false)}/>
       <section className="panel" aria-labelledby="okx-integration-title">
         <div className="section-head">
           <div>
@@ -389,59 +363,12 @@ export function IntegrationsPanel({ api, onRefresh }: { api: Api; onRefresh: () 
           </button>
         </div>
 
-        {provider === 'agy_cli' && (
-          <div className="agy-box">
-            <div className="section-head">
-              <h3>官方 agy CLI 环境探测与登录引导</h3>
-              <span className={`tag ${agyStatus?.logged_in ? 'green' : ''}`}>
-                {agyStatus ? (agyStatus.installed ? (agyStatus.logged_in ? 'agy 已登录' : 'agy 未登录') : '容器未安装 agy') : '检测中…'}
-              </span>
-            </div>
-            {agyStatus && (
-              <ul className="intel-reasons">
-                <li>可执行文件：{agyStatus.installed ? `${agyStatus.resolved_binary} (${agyStatus.version || '已检测到'})` : `未检测到 (${agyStatus.binary_path})`}</li>
-                <li>凭证持久化目录：<span className="mono">{agyStatus.agy_home}</span>（Docker 下挂载到 `/data` 重启不丢失）</li>
-                <li>登录态检测：{agyStatus.credentials_detected ? '已检测到 OAuth 缓存凭证' : agyStatus.env_auth_detected ? '已检测到 GEMINI_API_KEY / ADC 环境变量' : '尚未登录'} · 官方 Python SDK (`google.antigravity`)：{agyStatus.sdk_installed ? '已安装' : '未安装'}</li>
-              </ul>
-            )}
-            <div className="risk-actions">
-              <button type="button" disabled={busy || !agyStatus?.installed} onClick={startAgyLogin}>启动 agy 官方登录</button>
-              <button type="button" disabled={busy} onClick={refreshAgyStatus}>刷新 agy 状态</button>
-              {agyStatus?.session.running && <button type="button" className="danger" disabled={busy} onClick={cancelAgyLogin}>取消登录</button>}
-            </div>
-            {agyStatus?.session && agyStatus.session.state !== 'idle' && (
-              <div className="agy-session">
-                <p className="muted">会话状态：{agyStatus.session.state} · {agyStatus.session.message}</p>
-                {agyStatus.session.auth_url && (
-                  <p>
-                    官方授权链接：{' '}
-                    <a className="green" href={agyStatus.session.auth_url} target="_blank" rel="noreferrer">{agyStatus.session.auth_url}</a>
-                  </p>
-                )}
-                {agyStatus.session.running && (
-                  <form className="paper-controls" onSubmit={submitAgyCode}>
-                    <label>
-                      回填授权码
-                      <input value={authCode} onChange={e => setAuthCode(e.target.value)} placeholder="粘贴浏览器授权后获得的授权码" required />
-                    </label>
-                    <button type="submit" disabled={busy}>提交授权码</button>
-                  </form>
-                )}
-              </div>
-            )}
-            <p className="muted">
-              提示：若当前 Docker 容器未预装 `agy`，可在宿主机运行 `agy` 完成官方浏览器登录后将 `~/.gemini` 挂载到容器 `/data/agy-home/.gemini`，或直接切换到「Google Gemini API / OpenAI 兼容 API」填写 API Key 开箱即用。
-            </p>
-          </div>
-        )}
-
         <form className="integration-form" onSubmit={saveAiConfig}>
           <div className="intel-form-grid">
             {provider === 'agy_cli' && (
-              <label>
-                agy 可执行路径
+              <details><summary>AGY 高级设置</summary><label>自定义可执行路径
                 <input value={agyBinaryPath} onChange={e => setAgyBinaryPath(e.target.value)} placeholder="agy" />
-              </label>
+              </label></details>
             )}
             {provider === 'openai_compatible' && (
               <label>
@@ -451,18 +378,32 @@ export function IntegrationsPanel({ api, onRefresh }: { api: Api; onRefresh: () 
             )}
             <label>
               模型名称
-              <input value={model} onChange={e => setModel(e.target.value)} placeholder={provider === 'gemini_api' ? 'gemini-2.5-flash' : provider === 'openai_compatible' ? 'gpt-4o-mini' : '留空使用 agy 默认模型'} />
+              <input value={model} onChange={e => {setModel(e.target.value);if(provider==='gemini_api')setEffort('auto')}} placeholder={provider === 'gemini_api' ? 'gemini-2.5-flash' : provider === 'openai_compatible' ? 'gpt-4o-mini' : '留空使用 agy 默认模型'} />
             </label>
             <label>
-              {provider === 'agy_cli' ? '备用 GEMINI_API_KEY（可选）' : 'AI API Key'}
+              {provider === 'agy_cli' ? 'GEMINI_API_KEY（可选）' : 'AI API Key'}
               <input type="password" value={aiApiKey} onChange={e => setAiApiKey(e.target.value)} placeholder={provider === data?.ai.provider && baseUrl === data.ai.base_url && data.ai.api_key_masked || '填写 API Key'} />
             </label>
+            <EffortSelect provider={provider} model={model} value={effort} label="主模型思维强度" onChange={setEffort}/>
             <label>
               超时时间（秒）
               <input type="number" min={5} max={180} value={timeoutSeconds} onChange={e => setTimeoutSeconds(Number(e.target.value))} />
             </label>
           </div>
 
+          <div className="ai-policy-box">
+            <h3>选币偏好</h3>
+            {data?.external_intel ? <p>当前使用外部情报源，请在对应情报页调整置信度。</p> :
+              <div className="threshold-control">
+                <label>最低置信度（%）<input type="number" required min="0" max="100" step="any" value={threshold} onChange={e=>setThreshold(e.target.value)}/></label>
+                <input type="range" aria-label="调整最低置信度" min="0" max="100" value={threshold} onChange={e=>setThreshold(e.target.value)}/>
+                <button type="button" onClick={()=>setThreshold('62')}>恢复 62%</button>
+              </div>}
+            <small>降低门槛会扩大候选范围。行情失效、宏观静默和组合风险限制仍会拦截开仓。</small>
+            <label>策略提示词<textarea rows={5} maxLength={6000} value={prompt} onChange={e=>setPrompt(e.target.value)}/></label>
+            <div className="section-head"><small>用于选币和持仓复评。保留工具协议与风控约束。更高思维强度可能增加延迟和费用。</small>
+              <button type="button" onClick={()=>setPrompt(data?.default_strategy_prompt || '')}>恢复默认提示词</button></div>
+          </div>
           <div className="ai-policy-box">
             <h3>托管权限</h3>
             <div className="mode-switcher">
@@ -485,6 +426,7 @@ export function IntegrationsPanel({ api, onRefresh }: { api: Api; onRefresh: () 
                 <option value="openai_compatible">OpenAI 兼容 API</option><option value="gemini_api">Gemini API</option><option value="agy_cli">agy CLI</option>
               </select></label>
               <label>备用模型名<input value={backup.model} required={backup.provider !== 'agy_cli'} onChange={e => setBackup({...backup,model:e.target.value})}/></label>
+              <EffortSelect {...backup} label="备用模型思维强度" value={backup.reasoning_effort} onChange={level=>setBackup({...backup,reasoning_effort:level})}/>
               {backup.provider === 'openai_compatible' && <label>备用 Base URL<input value={backup.base_url} placeholder="留空使用官方接口"
                 onChange={e => setBackup({...backup,base_url:e.target.value,api_key:'',api_key_masked:''})}/></label>}
               {backup.provider === 'agy_cli' && <label>备用 agy 路径<input value={backup.agy_binary_path || 'agy'} onChange={e => setBackup({...backup,agy_binary_path:e.target.value})}/></label>}
@@ -504,10 +446,11 @@ export function IntegrationsPanel({ api, onRefresh }: { api: Api; onRefresh: () 
             <label className="intel-check"><input type="checkbox" checked={voting} onChange={e => setVoting(e.target.checked)}/>
               启用投票 · 主模型与评审模型合计严格过半才执行</label>
             {voters.map((v,i) => <div className="voter" key={i}>
-              <label>评审引擎 {i+1}<select value={v.provider} onChange={e => updateVoter(i,{provider:e.target.value as AiProvider,api_key:'',api_key_masked:'',base_url:'',model:''})}>
+              <label>评审引擎 {i+1}<select value={v.provider} onChange={e => updateVoter(i,{provider:e.target.value as AiProvider,reasoning_effort:'auto',api_key:'',api_key_masked:'',base_url:'',model:''})}>
                 <option value="openai_compatible">OpenAI 兼容 API</option><option value="gemini_api">Gemini API</option><option value="agy_cli">agy CLI</option>
               </select></label>
               <label>评审模型 {i+1}<input value={v.model} onChange={e => updateVoter(i,{model:e.target.value})}/></label>
+              <EffortSelect {...v} label={'评审 '+(i+1)+' 思维强度'} value={v.reasoning_effort} onChange={level=>updateVoter(i,{reasoning_effort:level})}/>
               {v.provider === 'openai_compatible' && <label>评审 Base URL {i+1}<input value={v.base_url} placeholder="留空使用官方接口" onChange={e => updateVoter(i,{base_url:e.target.value,api_key:'',api_key_masked:''})}/></label>}
               {v.provider === 'agy_cli' && <label>评审 agy 路径<input value={v.agy_binary_path || 'agy'} onChange={e => updateVoter(i,{agy_binary_path:e.target.value})}/></label>}
               <label>评审 Key {i+1}<input type="password" value={v.api_key || ''} placeholder={v.api_key_masked} onChange={e => updateVoter(i,{api_key:e.target.value})}/></label>
@@ -524,7 +467,7 @@ export function IntegrationsPanel({ api, onRefresh }: { api: Api; onRefresh: () 
             <label>Modal 应用端点<input required value={modalApp} onChange={e => setModalApp(e.target.value)}/></label>
             <label>月度函数运行预算估算（USD）<input required type="number" min="0.001" step="any" value={budget} onChange={e => setBudget(e.target.value)}/></label>
             <small>达到估算预算后自动转本地，不含云端巡检、存储和容器空闲费用。</small>
-            <small>使用后端 Modal SDK 凭证和已部署的应用名。止损始终在本地与交易所执行。</small>
+            <small>在顶部登录 Modal 并检查应用后开启。止损始终在本地与交易所执行。</small>
           </div>
 
           <div className="risk-actions">

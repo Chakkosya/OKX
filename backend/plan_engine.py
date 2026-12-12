@@ -58,6 +58,10 @@ class TradePlanEngine:
         atomic_write_json(self.path, self.data)
         self.t.changed()
 
+    @staticmethod
+    def event(plan, detail):
+        plan.setdefault("events", []).append(dict(at=time.time(), detail=detail))
+
     def find(self, plan_id):
         for row in self.plans:
             if row["plan_id"] == plan_id:
@@ -84,6 +88,7 @@ class TradePlanEngine:
                "replay": record["replay"], "regime": raw["global_regime"]["state"], "budget_preview": budget,
                "status": "ARMED" if auto else "PENDING_APPROVAL", "stop": str(plan.hard_stop_loss),
                "legs": [{**e, "state": "waiting"} for e in budget["entries"]]}
+        self.event(row, "自动托管启动入场监控" if auto else "等待人工审批")
         self.plans.append(row)
         record.update(proposal_id=row["plan_id"], budget_preview=budget, auto_executed=auto,
                       status="armed" if auto else "pending")
@@ -104,6 +109,7 @@ class TradePlanEngine:
             risk=self.t.risk, feature=raw.get("technical", {}).get(s, {}))
         if D(budget["max_loss_usdt"]) > D(p["budget_preview"]["max_loss_usdt"]):
             raise TradingError("风险预算已变化，请重新评估")
+        self.event(p, "审批通过，启动入场监控")
         p.update(status="ARMED", budget_preview=budget, stress=for_budget(p["stress"], budget),
                  legs=[{**e, "state": "waiting"} for e in budget["entries"]])
         self.save()
@@ -129,6 +135,9 @@ class TradePlanEngine:
         now = time.time()
         self.cancel_legs(p)
         p.update(status=status, exit_reason=reason, closed_at=now)
+        if not p.get("opened"):
+            self.event(p, p.get("cancel_reason") or {"expired": "等待时间已到，剧本过期", "cancelled": "手动撤销剧本",
+                       "stop_and_close": "全平停机，取消入场"}.get(reason, "取消剩余入场，未成交"))
         if p.get("opened") and not any(r["plan_id"] == p["plan_id"] for r in self.t.trades):
             row = {k: p[k] for k in ("instrument", "plan_id", "strategy_type", "direction", "regime", "stress",
                                       "entry_price", "opened", "position_id", "closed_at", "exit_reason", "replay")}
@@ -177,6 +186,9 @@ class TradePlanEngine:
             algo_id = existing["algoId"]
         else:
             algo_id = await self.ex.stop(pos, price, "s" + target["plan_id"] + uuid4().hex[:10])
+        if p and (target.get("algo_id") != algo_id or target.get("breakeven_protected") != breakeven):
+            label = "保本止损" if breakeven else "保护止损"
+            self.event(p, f"{label}已确认，触发价 {price}，覆盖 {pos.contracts} 张")
         target.update(stop=str(price), algo_id=algo_id, breakeven_protected=breakeven,
                       protected_size=str(pos.contracts), sync_pending=False)
         if p and not any(leg["state"] == "waiting" for leg in p["legs"]):
@@ -373,6 +385,8 @@ class TradePlanEngine:
                 else:
                     self.t.alert(f"{s} 第一止盈部分成交 {filled} 张")
             if order.filled_size:
+                label = {"entry": "入场", "tp1": "第一档止盈", "review_reduce": "复评减仓", "exit": "退出"}[pending["kind"]]
+                self.event(p, f"{label}成交 {order.filled_size} 张" + (f"，均价 {order.average_price}" if order.average_price else ""))
                 before = D(pending.get("before", 0))
                 p["expected_size"] = str(before + order.filled_size if pending["kind"] == "entry" else before - order.filled_size)
         await self.t.reconcile()
@@ -503,6 +517,7 @@ class TradePlanEngine:
         p.pop("tp1_filled", None)
         if (pos.contracts > previous or leverage_changed) and self.control == "RUNNING":
             self.pause()
+        self.event(p, f"外部调仓，重新核算 {pos.contracts} 张，杠杆 {pos.leverage} 倍")
         self.t.alert(f"{pos.instrument} 检测到外部调仓，当前 {pos.contracts} 张，更新保护")
         self.save()
 

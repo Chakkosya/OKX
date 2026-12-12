@@ -200,6 +200,8 @@ class Runtime:
                     await self.refresh_holdings()
             except Exception as exc:
                 log.warning("Intel scan failed: %s", type(exc).__name__)
+                if self.auto:
+                    self.trader.scan_failure(exc)
             try:
                 await asyncio.wait_for(self.scan_requested.wait(), timeout=30)
             except TimeoutError:
@@ -212,6 +214,9 @@ class Runtime:
         light = raw.get("global_regime", {}).get("light")
         picks = sorted(row["symbol"] for row in raw.get("top_candidates", []))
         events = set(picks) - set(wake.get("picks", []))
+        if not picks and raw.get("timestamp") and wake.get("scan") != raw["timestamp"]:
+            events.add("全市场巡检完成")
+        wake["scan"] = raw.get("timestamp")
         if light != wake.get("light"):
             events.add("大盘切换")
         zones, spikes = [], []

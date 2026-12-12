@@ -63,6 +63,7 @@ class Market:
     prices: dict[str, float] = field(default_factory=dict)
     price_timestamps: dict[str, float] = field(default_factory=dict)
     scanned_count: int = 0
+    core_gaps: list[str] = field(default_factory=list)
     all_oi: dict = field(default_factory=dict)
     universe: list[dict] = field(default_factory=list)
     fear_greed: list[Observation] = field(default_factory=list)
@@ -289,12 +290,19 @@ class DataPipeline:
                 if ticker["instId"] == BTC:
                     market.market_timestamp = record.timestamp
         btc_bars = market.bars_4h[BTC]
-        market.core_market_failed = not (
-            instruments and market.market_timestamp is not None and len(btc_bars) >= 43
-            and btc_bars[-1].close_ts == int(as_of // FOUR_HOURS) * FOUR_HOURS
-            and len(market.btc_daily) >= 7
-            and market.btc_daily[-1].close_ts == int(as_of // DAY) * DAY
-        )
+        if not instruments:
+            market.core_gaps.append("OKX 未返回永续合约清单")
+        if market.market_timestamp is None:
+            market.core_gaps.append("未获取 BTC 最新成交时间")
+        if len(btc_bars) < 43:
+            market.core_gaps.append(f"BTC 4H 已收盘 K 线仅 {len(btc_bars)}/43 根")
+        elif btc_bars[-1].close_ts != int(as_of // FOUR_HOURS) * FOUR_HOURS:
+            market.core_gaps.append("BTC 4H 缺最新收盘 K 线")
+        if len(market.btc_daily) < 7:
+            market.core_gaps.append(f"BTC 日线仅 {len(market.btc_daily)}/7 根")
+        elif market.btc_daily[-1].close_ts != int(as_of // DAY) * DAY:
+            market.core_gaps.append("BTC 日线缺最新收盘 K 线")
+        market.core_market_failed = bool(market.core_gaps)
         if market.core_market_failed or not all(bars) or not all(daily.values()) or not all(daily_bars):
             market.degraded_sources.append("okx_market")
         if any(not market.funding[symbol] or not market.open_interest[symbol] for symbol in symbols):

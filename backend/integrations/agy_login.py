@@ -1,13 +1,11 @@
 import asyncio
-import importlib.util
-import os
 import re
 import time
 from contextlib import suppress
 from pathlib import Path
 from typing import Any
 
-from backend.integrations.ai_engine import resolve_agy_binary
+from backend.integrations.ai_engine import agy_environment, resolve_agy_binary
 from backend.okx.models import TradingError
 
 URL_RE = re.compile(r"https://[^\s\"'<>]+")
@@ -23,53 +21,31 @@ class AgyLoginManager:
         self.reader_task: asyncio.Task[None] | None = None
         self.state: str = "idle"
         self.auth_url: str = ""
-        self.output_excerpt: str = ""
         self.message: str = ""
         self.started_at: float | None = None
 
-    def _has_credentials(self) -> tuple[bool, str]:
-        for root in (self.agy_home / ".gemini", Path.home() / ".gemini"):
-            if root.is_dir():
-                for item in root.iterdir():
-                    if item.is_file() and item.stat().st_size > 0:
-                        return True, str(root)
-        return False, str(self.agy_home / ".gemini")
-
-    async def _probe_version(self, binary: str) -> str:
-        try:
-            proc = await asyncio.create_subprocess_exec(
-                binary, "--version",
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-            )
-            stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=3.0)
-            text = (stdout or stderr).decode("utf-8", errors="replace").strip()
-            return text.splitlines()[0][:80] if text else ""
-        except (OSError, TimeoutError):
-            return ""
-
     async def status(self, binary_path: str = "agy") -> dict[str, Any]:
         binary = resolve_agy_binary(binary_path)
-        version = await self._probe_version(binary) if binary else ""
-        has_creds, creds_dir = self._has_credentials()
-        env_auth = any(bool(os.getenv(var)) for var in ("GEMINI_API_KEY", "GOOGLE_API_KEY", "AGY_ADC_AUTH"))
-        try:
-            sdk_installed = importlib.util.find_spec("google.antigravity") is not None
-        except ModuleNotFoundError:
-            sdk_installed = False
-        return {
-            "binary_path": binary_path,
-            "installed": binary is not None,
-            "resolved_binary": binary or "",
-            "version": version,
-            "agy_home": str(self.agy_home),
-            "credentials_dir": creds_dir,
-            "logged_in": has_creds or env_auth,
-            "credentials_detected": has_creds,
-            "env_auth_detected": env_auth,
-            "sdk_installed": sdk_installed,
-            "session": self.session_view(),
-        }
+        version, logged_in = "", False
+        if binary:
+            env = agy_environment(self.agy_home)
+            for args in (["--version"], ["login", "--status"]):
+                try:
+                    proc = await asyncio.create_subprocess_exec(binary, *args, env=env, cwd=env["HOME"],
+                        stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT)
+                    stdout, _ = await asyncio.wait_for(proc.communicate(), 6)
+                except TimeoutError:
+                    proc.kill()
+                    await proc.wait()
+                    break
+                except OSError:
+                    break
+                if args[0] == "--version":
+                    version = stdout.decode("utf-8", errors="replace").strip().split("\n")[0][:80]
+                else:
+                    logged_in = proc.returncode == 0
+        return dict(binary_path=binary_path, installed=bool(binary), resolved_binary=binary or "",
+                    version=version, agy_home=str(self.agy_home), logged_in=logged_in, session=self.session_view())
 
     def session_view(self) -> dict[str, Any]:
         running = self.process is not None and self.process.returncode is None
@@ -77,7 +53,6 @@ class AgyLoginManager:
             "state": self.state,
             "running": running,
             "auth_url": self.auth_url,
-            "output_excerpt": self.output_excerpt,
             "message": self.message,
         }
 
@@ -91,10 +66,9 @@ class AgyLoginManager:
                     break
                 text = raw.decode("utf-8", errors="replace")
                 chunks.append(text)
-                joined = "".join(chunks)[-1200:]
-                self.output_excerpt = joined[-600:]
+                joined = "".join(chunks)
                 match = URL_RE.search(joined)
-                if match and not self.auth_url:
+                if match and (not self.auth_url or match.group(0).startswith(self.auth_url)):
                     self.auth_url = match.group(0)
                     if self.state in ("idle", "awaiting_url"):
                         self.state = "awaiting_code"
@@ -103,7 +77,7 @@ class AgyLoginManager:
             if self.state != "cancelled":
                 if code == 0:
                     self.state = "completed"
-                    self.message = "agy 登录会话已完成"
+                    self.message = "AGY 授权完成，登录状态已保存"
                 else:
                     self.state = "failed"
                     self.message = f"agy 登录进程退出（exit={code}），请检查网络或改用 Gemini / OpenAI API Key"
@@ -118,21 +92,17 @@ class AgyLoginManager:
         binary = resolve_agy_binary(binary_path)
         if binary is None:
             raise TradingError(
-                "当前环境未安装 agy CLI，请在宿主机安装登录后挂载凭证目录，或切换 Gemini API / OpenAI 兼容接口",
+                "未找到 AGY，请检查自定义路径或更新容器镜像",
                 400,
             )
         await self.cancel()
-        self.agy_home.mkdir(parents=True, exist_ok=True)
-        env = os.environ.copy()
-        env["HOME"] = str(self.agy_home)
-        env["NO_BROWSER"] = "1"
+        env = agy_environment(self.agy_home)
         self.state = "awaiting_url"
         self.auth_url = ""
-        self.output_excerpt = ""
         self.message = "正在启动 agy 官方登录流程…"
         self.started_at = time.monotonic()
         self.process = await asyncio.create_subprocess_exec(
-            binary,
+            binary, "login", "--no-browser", cwd=env["HOME"],
             stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.STDOUT,
@@ -175,6 +145,7 @@ class AgyLoginManager:
                 await self.reader_task
             self.reader_task = None
         self.process = None
+        self.auth_url = ""
         if self.state == "cancelled":
             self.message = "已取消 agy 登录会话"
         return self.session_view()

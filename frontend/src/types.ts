@@ -1,5 +1,6 @@
 export type TradingMode = 'paper' | 'shadow' | 'okx_demo' | 'okx_live'
 export type AiProvider = 'agy_cli' | 'gemini_api' | 'openai_compatible'
+export type Effort = 'auto' | 'none' | 'minimal' | 'low' | 'medium' | 'high' | 'xhigh' | 'max'
 export type AiExecutionMode = 'advisory' | 'auto'
 
 export const modes = { paper: '本地 Paper', shadow: '影子 Shadow', okx_demo: 'OKX 模拟盘', okx_live: 'OKX 实盘' }
@@ -35,6 +36,7 @@ interface Position {
 }
 
 export interface Monitor {
+  running?: {audit_id:string;stage:string;source:string}
   filtered?: Record<string, number>
   shadow_run?:{continuous:number;seconds:number;interruptions:number;fresh:boolean;rest_samples:number}
   busy: boolean
@@ -67,6 +69,7 @@ export interface Journal {
 }
 
 export interface Voter {
+  reasoning_effort?:Effort
   provider: AiProvider
   model: string
   base_url: string
@@ -85,7 +88,13 @@ export interface OkxSlotView {
   passphrase_masked: string
 }
 
+export interface ModalLoginView {
+  state:string; installed:boolean; logged_in:boolean; external:boolean; workspace:string
+  running:boolean; auth_url:string; code:string; message:string
+}
+
 export interface IntegrationsView {
+  confidence_threshold:number; strategy_prompt:string; default_strategy_prompt:string; external_intel:boolean
   backup?: Voter
   review_mode: 'balanced'|'strict'
   modal_budget_usd:number
@@ -102,6 +111,7 @@ export interface IntegrationsView {
     live: OkxSlotView
   }
   ai: {
+    reasoning_effort: Effort
     provider: AiProvider
     model: string
     base_url: string
@@ -137,7 +147,6 @@ export interface AgySessionView {
   state: string
   running: boolean
   auth_url: string
-  output_excerpt: string
   message: string
 }
 
@@ -147,11 +156,7 @@ export interface AgyStatusView {
   resolved_binary: string
   version: string
   agy_home: string
-  credentials_dir: string
   logged_in: boolean
-  credentials_detected: boolean
-  env_auth_detected: boolean
-  sdk_installed: boolean
   session: AgySessionView
 }
 
@@ -168,6 +173,12 @@ interface Stress {
 }
 
 export interface Decision {
+  audit_id?: string; source?:'automatic'|'review'|'manual'; provider?:string; model_called?:boolean; reasoning_effort?:Effort
+  latency_ms?:number; stage?:string; proposal_id?:string; plan_status?:string; cancel_reason?:string
+  events?: {at:number;detail:string}[]
+  trade?: Journal['trades'][number] & {entry_price:string; exit_price?:string; strategy_type:string; direction:string}
+  evidence?: {market_diagnosis:string;candidate_comparison:Record<string,string>;news:{title:string;source:string;published_at:string;matched_keywords?:string[]}[]
+    fresh:boolean; timestamp?:string;threshold?:number;scanned:number;universe:number;qualified:number;remaining_blocks:string[];degraded:string[]}
   action: 'hold' | 'create_trade_plan' | 'exit' | 'reduce' | 'trail' | 'tighten' | 'breakeven'
   instruction?:string; model?:string; failover?:boolean; status?:string; instrument?:string
   independent?:{role:string;model:string;reason:string;approve:boolean}[]
@@ -181,7 +192,7 @@ export interface Decision {
   budget_preview?: Budget
   stress?: Stress
   replay?: { samples_15m?:number; own_samples?:number; windows?: {start:number;train:number;test:number;train_mean:string;test_mean:string}[]; engine: string; sample_size: number; win_rate: number; payoff_ratio: string; max_drawdown_pct: string }
-  votes: {role?:string;model: string; approve: boolean; reason: string}[]
+  votes: {role?:string;effort?:Effort;model: string; approve: boolean; reason: string}[]
   tools: { tool: string; args: {instrument?: string}; result: Stress | {symbol:string; score:string}[] }[]
 }
 

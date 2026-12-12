@@ -83,3 +83,34 @@
   .safety .mode-group { display:grid; grid-template-columns:1fr 1fr; }
   .safety .danger { grid-column:1/-1; }
 }
+
+.account-access { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:14px; margin-top:16px; }
+.account-access .inset { display:flex; flex-direction:column; gap:12px; }
+.account-access form,.threshold-control { display:grid; gap:12px; margin-top:12px; align-items:end; }
+.account-access p { margin:0; }
+.account-access a { text-decoration:underline; }
+.account-access .tag { white-space:normal; }
+.threshold-control { grid-template-columns:minmax(140px,180px) 1fr auto; }
+.threshold-control input[type=range] { padding:0; width:100%; accent-color:var(--accent); }
+.integration-form textarea { width:100%; min-height:106px; resize:vertical; line-height:1.7; padding:12px; }
+.decision-log .mode-group { display:flex; margin:16px 0; gap:8px; flex-wrap:wrap; }
+.decision-log input[type=search] { width:100%; margin-bottom:14px; }
+.log-entry { border-top:1px solid var(--border); padding:16px 0; }
+.log-entry:first-of-type { margin-top:16px; }
+.log-entry summary,.console .report,.account-access .inset { overflow-wrap:anywhere; }
+.log-entry summary { cursor:pointer; line-height:1.9; }
+.log-entry summary strong { margin:0 1rem; }
+.log-meta,.record-id { font-family:var(--mono); font-size:.78rem; color:var(--muted); }
+.record-id { display:block; margin-top:14px; }
+.evidence { margin:14px 0; padding:16px; border-radius:12px; background:rgba(146,190,168,.055); }
+.score-line,.news-evidence { padding:10px 0; border-top:1px solid var(--border); font-size:.86rem; line-height:1.7; }
+.score-line { display:grid; grid-template-columns:70px 1fr; gap:10px; }
+.news-evidence { color:#eac988; }
+.evidence small { display:block; margin-top:8px; }
+.audit-events { padding-left:14px; margin:18px 0; border-left:2px solid var(--accent); }
+@media (max-width:720px) {
+ .account-access,.threshold-control { grid-template-columns:minmax(0,1fr); }
+ .log-entry summary span:last-of-type { display:block; }
+ .console-tabs button { font-size:.78rem; white-space:normal; }
+ .score-line { grid-template-columns:1fr; gap:2px; }
+}

@@ -81,6 +81,13 @@ jobs:
           trap 'docker logs okx-smoke; docker stop okx-smoke' EXIT
           base=http://127.0.0.1:18000
           curl -fsS --retry 15 --retry-all-errors --retry-delay 1 "$base/api/v1/intel/health"
+          docker exec okx-smoke agy --version
+          curl -fsS -H "Authorization: Bearer $APP_ACCESS_TOKEN" "$base/api/integrations/ai/agy-status" |
+            jq -e '.installed and (.version | length > 0)'
+          curl -fsS -H "Authorization: Bearer $APP_ACCESS_TOKEN" "$base/api/integrations/modal/status" |
+            jq -e '.installed'
+          curl -fsS -H "Authorization: Bearer $APP_ACCESS_TOKEN" "$base/api/ai/logs" |
+            jq -e '.total == 0'
           curl -fsS "$base/" | grep -q '/assets/'
           curl -fsS "$base/intel.html" | grep -q '/assets/'
           curl -fsS -H "Authorization: Bearer $APP_ACCESS_TOKEN" "$base/api/account" |

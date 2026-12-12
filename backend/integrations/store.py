@@ -16,9 +16,23 @@ from backend.config import Settings
 OkxTarget = Literal["demo", "live"]
 TradingMode = Literal["paper", "shadow", "okx_demo", "okx_live"]
 AiProvider = Literal["agy_cli", "gemini_api", "openai_compatible"]
+ReasoningEffort = Literal["auto", "none", "minimal", "low", "medium", "high", "xhigh", "max"]
 AiExecutionMode = Literal["advisory", "auto"]
 
 ENC_PREFIX = "enc:v1:"
+
+
+def resolve_agy_binary(binary_path: str) -> str | None:
+    candidate = (binary_path or "agy").strip()
+    found = shutil.which(candidate)
+    if found or candidate != "agy":
+        return found
+    home = Path.home()
+    local = Path(os.environ.get("LOCALAPPDATA", home / "AppData" / "Local"))
+    for path in (home / ".local/bin/agy", local / "agy/bin/agy.exe", home / ".gemini/bin/agy.exe"):
+        if path.is_file():
+            return str(path)
+    return None
 
 
 def mask_secret(value: str) -> str:
@@ -143,6 +157,7 @@ class OkxSlot:
 class AiConfig:
     provider: AiProvider = "agy_cli"
     model: str = ""
+    reasoning_effort: ReasoningEffort = "auto"
     base_url: str = ""
     api_key: str = ""
     agy_binary_path: str = "agy"
@@ -164,6 +179,10 @@ class IntegrationState:
     modal_budget_usd: float = 30
     voting: bool = False
     auto_wake: bool = True
+    modal_token_id: str = ""
+    modal_token_secret: str = ""
+    modal_workspace: str = ""
+    strategy_prompt: str = ""
     modal_enabled: bool = False
     modal_app: str = "okx-market-intel"
     ai: AiConfig = field(default_factory=AiConfig)
@@ -264,6 +283,10 @@ class IntegrationStore:
             okx_demo_cleared=bool(okx_raw.get("demo_cleared", False)),
             okx_live_cleared=bool(okx_raw.get("live_cleared", False)),
             active_mode=active_mode,
+            modal_token_id=self._decrypt_optional(raw.get("modal_token_id")),
+            modal_token_secret=self._decrypt_optional(raw.get("modal_token_secret")),
+            modal_workspace=raw.get("modal_workspace", ""),
+            strategy_prompt=raw.get("strategy_prompt", ""),
             voters=[AiConfig(**{**row, "api_key": self._decrypt_optional(row.get("api_key"))})
                     for row in raw.get("voters", [])],
             backup=AiConfig(**{**raw["backup"], "api_key": self._decrypt_optional(raw["backup"].get("api_key"))})
@@ -274,6 +297,7 @@ class IntegrationStore:
             ai=AiConfig(
                 provider=provider,
                 model=str(ai_raw.get("model") or ""),
+                reasoning_effort=ai_raw.get("reasoning_effort", "auto"),
                 base_url=str(ai_raw.get("base_url") or ""),
                 api_key=self._decrypt_optional(ai_raw.get("api_key")),
                 agy_binary_path=str(ai_raw.get("agy_binary_path") or "agy") or "agy",
@@ -287,6 +311,9 @@ class IntegrationStore:
     def save(self) -> None:
         payload = {
             "version": 1,
+            "modal_token_id": encrypt_secret(self.state.modal_token_id, self.master_key),
+            "modal_token_secret": encrypt_secret(self.state.modal_token_secret, self.master_key),
+            "modal_workspace": self.state.modal_workspace,
             "backup": {**asdict(self.state.backup), "api_key": encrypt_secret(self.state.backup.api_key, self.master_key)}
                       if self.state.backup else None,
             "voters": [{**asdict(v), "api_key": encrypt_secret(v.api_key, self.master_key)} for v in self.state.voters],
@@ -310,6 +337,7 @@ class IntegrationStore:
             "ai": {
                 "provider": self.state.ai.provider,
                 "model": self.state.ai.model,
+                "reasoning_effort": self.state.ai.reasoning_effort,
                 "base_url": self.state.ai.base_url,
                 "api_key": encrypt_secret(self.state.ai.api_key, self.master_key),
                 "agy_binary_path": self.state.ai.agy_binary_path,
@@ -361,10 +389,7 @@ class IntegrationStore:
         if ai.provider == "agy_cli":
             if agy_available is not None:
                 return agy_available
-            candidate = (ai.agy_binary_path or "agy").strip()
-            if os.path.sep in candidate or (os.path.altsep and os.path.altsep in candidate):
-                return Path(candidate).is_file()
-            return shutil.which(candidate) is not None
+            return resolve_agy_binary(ai.agy_binary_path) is not None
         if ai.provider == "gemini_api":
             return bool(ai.api_key or os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY"))
         if ai.provider == "openai_compatible":
@@ -409,14 +434,20 @@ class IntegrationStore:
                 if not getattr(slot, attr):
                     setattr(slot, attr, getattr(fallback, attr))
 
+    def modal_credentials(self):
+        if self.state.modal_token_id and self.state.modal_token_secret:
+            return self.state.modal_token_id, self.state.modal_token_secret
+        return None
+
     def options(self):
-        return {k: getattr(self.state, k) for k in ("voting", "auto_wake", "modal_enabled", "modal_app", "review_mode", "modal_budget_usd")}
+        return {k: getattr(self.state, k) for k in ("voting", "auto_wake", "modal_enabled", "modal_app", "review_mode", "modal_budget_usd", "strategy_prompt")}
 
     def update_ai(
         self,
         *,
         provider: AiProvider | None = None,
         model: str | None = None,
+        reasoning_effort: ReasoningEffort | None = None,
         base_url: str | None = None,
         api_key: str | None = None,
         clear_api_key: bool = False,
@@ -437,8 +468,11 @@ class IntegrationStore:
                 setattr(self.state, key, value)
         if (provider and ai.provider != provider) or (base_url is not None and ai.base_url != base_url):
             ai.api_key = ""
-        if provider is not None:
+        if provider is not None and provider != ai.provider:
             ai.provider = provider
+            ai.reasoning_effort = "auto"
+        if reasoning_effort is not None:
+            ai.reasoning_effort = reasoning_effort
         if model is not None:
             ai.model = model.strip()
         if base_url is not None:
@@ -481,7 +515,8 @@ class IntegrationStore:
             "backup": {**{k: v for k, v in asdict(self.state.backup).items() if k != "api_key"},
                        "api_key_masked": mask_secret(self.state.backup.api_key)} if self.state.backup else None,
             **self.options(),
-            "voters": [dict(provider=v.provider, model=v.model, base_url=v.base_url, agy_binary_path=v.agy_binary_path,
+            "voters": [dict(provider=v.provider, model=v.model, reasoning_effort=v.reasoning_effort,
+                            base_url=v.base_url, agy_binary_path=v.agy_binary_path,
                             api_key_masked=mask_secret(v.api_key), timeout_seconds=v.timeout_seconds)
                        for v in self.state.voters],
             "live_ui_locked": self.settings.okx_live_ui_locked,
@@ -493,6 +528,7 @@ class IntegrationStore:
             "ai": {
                 "provider": ai.provider,
                 "model": ai.model,
+                "reasoning_effort": ai.reasoning_effort,
                 "base_url": ai.base_url,
                 "api_key_configured": bool(ai.api_key) or (ai.provider == "gemini_api" and effective_gemini_env),
                 "api_key_masked": mask_secret(ai.api_key),

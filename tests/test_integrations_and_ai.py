@@ -34,6 +34,13 @@ NEW_PROTECTED = [
     ("GET", "/api/ai/history"),
     ("GET", "/api/journal"),
     ("GET", "/api/ai/monitor"),
+    ("GET", "/api/ai/logs"),
+    ("GET", "/api/integrations/modal/status"),
+    ("POST", "/api/integrations/modal/login"),
+    ("POST", "/api/integrations/modal/cancel"),
+    ("POST", "/api/integrations/modal/disconnect"),
+    ("POST", "/api/integrations/modal/token"),
+    ("POST", "/api/integrations/modal/test"),
     ("POST", "/api/control/pause"),
     ("POST", "/api/control/exit/SOL-USDT-SWAP"),
     ("GET", "/api/control/status"),
@@ -281,7 +288,7 @@ def test_ai_engines_ssrf_gemini_openai_and_agy_cli(trader, monkeypatch, tmp_path
     monkeypatch.setattr(ai_engine_module.asyncio, "create_subprocess_exec", fake_exec)
 
     assert trader.patch("/api/integrations/ai", json={
-        "provider": "agy_cli", "model": "gemini-2.5-pro", "agy_binary_path": str(fake_bin),
+        "provider": "agy_cli", "model": "gemini-2.5-pro", "agy_binary_path": str(fake_bin), "reasoning_effort":"xhigh",
     }).status_code == 200
     agy_test = trader.post("/api/integrations/ai/test")
     assert agy_test.status_code == 200 and agy_test.json()["ok"] is True
@@ -290,6 +297,7 @@ def test_ai_engines_ssrf_gemini_openai_and_agy_cli(trader, monkeypatch, tmp_path
     assert "--output-format" in recorded["args"]
     assert "json" in recorded["args"]
     assert "--model" in recorded["args"]
+    assert recorded["args"][recorded["args"].index("--effort")+1] == "xhigh"
     assert recorded["env"]["HOME"].endswith("agy-home")
 
 
@@ -333,6 +341,7 @@ def test_agy_login_status_missing_binary_and_controlled_session(trader, monkeypa
     fake_proc.wait = wait_proc
 
     async def fake_start_exec(*args, **kwargs):
+        assert args[1:] == ("login", "--no-browser")
         return fake_proc
 
     monkeypatch.setattr(agy_login_module, "resolve_agy_binary", lambda p: "/usr/bin/agy")

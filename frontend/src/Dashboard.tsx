@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { CustodyMonitor } from './CustodyMonitor'
-import { AiAssistantPanel } from './AiAssistantPanel'
+import { AiAssistantPanel, DecisionLog } from './AiAssistantPanel'
 import { payload, type Api } from './api'
 import { IntegrationsPanel } from './IntegrationsPanel'
 import { coin, direction, modes, number, percent, tone, type Account, type Decision, type Monitor, type Journal, type Plan } from './types'
@@ -24,7 +24,7 @@ function Curve({ journal }: {journal: Journal}) {
 }
 
 export function Dashboard({ api, logout }: { api: Api; logout: () => Promise<void> }) {
-  const [settings, setSettings] = useState(false)
+  const [tab,setTab] = useState<'home'|'logs'|'settings'>('home')
   const [account, setAccount] = useState<Account>()
   const [journal, setJournal] = useState<Journal>()
   const [plans, setPlans] = useState<Plan[]>([])
@@ -103,15 +103,17 @@ export function Dashboard({ api, logout }: { api: Api; logout: () => Promise<voi
     <header className="topbar"><div className="top-inner">
       <div className="brand"><span className="brand-symbol">Q</span> OKX 量化托管</div>
       <nav className="console-tabs" aria-label="控制台导航">
-        <button aria-pressed={!settings} onClick={() => setSettings(false)}>收益与 AI 托管</button>
-        <button aria-pressed={settings} onClick={() => setSettings(true)}>接入与风控设置</button>
+        <button aria-pressed={tab==='home'} onClick={() => setTab('home')}>收益与 AI 托管</button>
+        <button aria-pressed={tab==='logs'} onClick={() => setTab('logs')}>托管日志</button>
+        <button aria-pressed={tab==='settings'} onClick={() => setTab('settings')}>接入与风控设置</button>
       </nav>
       <div className="top-actions"><span className={'connection '+(online ? 'online' : 'offline')}><i/>{online ? '实时连接' : '重新连接中'}</span>
         <button onClick={() => void logout().catch(e => setError(e.message))}>退出 / 锁定</button></div>
     </div></header>
     <main className="workspace console">
       {error && <div className="notice error" role="alert">{error} <button onClick={refresh}>刷新</button></div>}
-      {settings ? <IntegrationsPanel api={api} onRefresh={refresh}/> : <>
+      {tab==='logs' ? <DecisionLog api={api} revision={[control,account?.mode,history[0]?.audit_id,journal?.trades[0]?.net_pnl_usdt,...plans.map(p=>p.status+p.stop+p.tp1_filled)].join('/')}/> :
+       tab==='settings' ? <IntegrationsPanel api={api} onRefresh={refresh}/> : <>
         <section className="panel portfolio">
           <div className="section-head">
             <div className="mode-group"><span className={'mode '+(account?.mode === 'okx_live' ? 'live':'')}>{account ? modes[account.mode] : '读取中'}</span>
@@ -163,7 +165,7 @@ export function Dashboard({ api, logout }: { api: Api; logout: () => Promise<voi
           {message && <p role="status">{message}</p>}
         </section>
         <AiAssistantPanel api={api} account={account} latest={history[0]} plans={plans} journal={journal} refresh={refresh}
-          openSettings={() => setSettings(true)} disabled={!!(stopping || stopped || paused || cooling)}/>
+          monitor={monitor} openSettings={() => setTab('settings')} disabled={!!(stopping || stopped || paused || cooling)}/>
       </>}
     </main>
   </>

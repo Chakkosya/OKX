@@ -27,10 +27,19 @@ npm.cmd run dev
 
 打开[本地控制台](http://127.0.0.1:5173)，用访问 Token 登录。Vite 将 `/api` 和 `/ws` 代理到后端。修改后端端口时同步调整 `frontend/vite.config.ts`。
 
+## 连接模型与云端计算
+
+打开「接入与风控设置」，顶部的「账号登录」提供两个独立入口。Docker 镜像内置 [Antigravity CLI](https://antigravity.google/docs/cli/getting-started) 和 Modal SDK。
+
+- **登录 AGY**　点击「登录 AGY」后打开 Google 授权页，完成授权，将返回的授权码填入控制台。登录信息由 CLI 保存在数据卷的 `agy-home` 目录。选用 AGY 时模型名留空可使用默认模型。源码启动会自动查找 PATH 和本机常用安装目录。
+- **登录 Modal**　点击「登录 Modal」，打开授权页并按提示确认工作区，或在「使用 Modal Token 登录」填入 Token ID 与 Secret。验证成功后凭证会加密保存。已部署应用的用户点击「检查云端应用」，确认压测和回放函数可用再启用云端计算。首次部署见下方说明。[Modal 授权说明](https://modal.com/docs/reference/cli/token)
+- **思维强度**　主模型、备用模型和各评审可以单独设置。选择「模型默认」时不传强度参数。AGY 使用 `--effort`，[OpenAI](https://developers.openai.com/api/docs/guides/reasoning) 按端点传递对应参数。[Gemini](https://ai.google.dev/gemini-api/docs/thinking) 2.5 的低、中、高分别使用 1,024、4,096、8,192 个思考 token 预算，后续系列使用思考等级。可用档位由具体模型决定。
+- **选币偏好**　最低置信度默认 62%，保存后在当前本地快照上重新筛选。可在「策略提示词」编辑选币、风险倾向和持仓复评要求，点「保存 AI 配置」生效。工具协议、交易授权与硬性风控独立执行。使用外部情报源时，在该服务的情报页调整门槛。
+
 ## 开启无人值守交易
 
 1. 在「接入与风控设置」选择交易通道。首次验证可在 Paper 演练入场、止盈和停机，再用 Shadow 连续观察 7～14 天。
-2. 选择主引擎，填写模型名和凭证。测试连接使用表单当前值，成功后点击「保存 AI 配置」。可选 OpenAI 兼容接口、Gemini API 或已登录的本机 `agy` CLI。
+2. 选择主引擎，填写模型名和凭证。测试连接使用表单当前值，成功后点击「保存 AI 配置」。可选 OpenAI 兼容接口、Gemini API 或已登录的 AGY。
 3. 选择评审方式。快速模式由主模型决策。均衡模式可加 1～4 个评审，主模型和评审合计须严格过半。严格模式至少配两个评审，先独立判断，再对匿名意见交叉复审。首位评审负责风险否决，第二位提出反方意见。严格模式下评审缺席或风险否决均保持观望。
 4. 设置组合风险限额和通知。选「全自动托管」，勾选「事件自动唤醒」，保存后回到首页确认显示「全自动托管中」。审批模式下，主动扫描生成的剧本须在 10 分钟内批准。
 5. 保持后端运行。新候选、灯色切换、触及支撑阻力带、4H 放量、平仓冷却结束会触发评估。合并 3 秒内的事件，两次评估最少间隔 5 分钟。无合格机会或风险闸门关闭时直接观望。首页的补充指令可留空。
@@ -70,6 +79,8 @@ npm.cmd run dev
 
 ### 监控与复盘
 
+打开「托管日志」，可按触发来源、持仓复评、已平仓复盘或异常筛选，支持搜索合约、模型、触发原因和记录编号。展开记录可查看当时的市场数据、置信度差距、新闻与宏观事件、模型判断、工具结果、投票、成交和净损益。数据缺失时保留具体缺口。主动扫描遇到行情有效但禁止入场时，可调用已配置的模型做只读分析。自动巡检受限时记录规则判断。
+
 在 Shadow 通道，打开自动唤醒并配置可用模型后，首页记录有效观察时长、连续时长、行情中断和 REST 备用采样次数。情报或关键行情过期、托管暂停、采样间隔超过 90 秒会中断连续计时。长时间观察应覆盖入场、止损、止盈与停机恢复，单次扫描无法验证这些表现。
 
 复盘按策略、大盘状态和币种等维度汇总手续费、资金费、预测收益、实际净损益和扫损后反转。模型投票统计只覆盖已执行且已结算的剧本。同一状态下某策略有至少 20 笔结算记录，最近 10 笔及此前最多 20 笔均净亏损时，后续该策略的仓位系数减半。
@@ -86,12 +97,13 @@ npm.cmd run dev
 | `POST /api/control/exit/{instrument}` | 按合约退出，保留其他仓位 |
 | `GET /api/ai/monitor` | 扫描、筛选原因、模型健康、组合压力、云端估算和 Shadow 观察记录 |
 | `POST /api/control/stop-and-close`、`POST /api/control/resume` | 全平停机、恢复托管 |
-| `POST /api/ai/analyze`、`GET /api/ai/history` | 主动扫描、决策与工具记录 |
+| `POST /api/ai/analyze`、`GET /api/ai/history` | 传 `{"background":true}` 立即返回 202 和记录编号，监控接口提供阶段，历史接口返回最近 50 条决策 |
+| `GET /api/ai/logs` | 按 `kind`、`q`、`offset` 查询带执行和结算的日志，每页 10 条 |
 | `GET /api/ai/plans`、`POST /api/ai/plans/{plan_id}/cancel` | 剧本状态、撤销未入场剧本 |
 | `POST /api/ai/proposals/{proposal_id}/execute` | 审批后启动监控 |
 | `GET /api/journal` | 净值曲线、交易统计及近期复盘 |
 
-数据目录优先使用 `APP_DATA_DIR`，其次为 `INTEL_DATA_DIR`，默认 `.intel_data`。`trade_plans.json` 保存剧本、熔断和停机状态，`trade_journal.json` 保存曲线、费用、预测与实际结算，`ai_audit.json` 保存最近决策。交易通道分账，风险限额和引擎配置共享。接入密钥加密存放在 `integrations.json`，长期运行请固定 `APP_SESSION_SECRET`，未设置时密钥派生依赖访问 Token 或本地密钥文件。备份时保留数据目录及对应密钥。
+数据目录优先使用 `APP_DATA_DIR`，其次为 `INTEL_DATA_DIR`，默认 `.intel_data`。`trade_plans.json` 保存剧本、熔断和停机状态，`trade_journal.json` 保存曲线、费用、预测与实际结算，`ai_audit.json` 保存最近 300 条决策。交易通道分账，风险限额和引擎配置共享。接入密钥加密存放在 `integrations.json`，长期运行请固定 `APP_SESSION_SECRET`，未设置时密钥派生依赖访问 Token 或本地密钥文件。备份时保留数据目录及对应密钥。
 
 生产构建同时生成 `frontend/dist/index.html`（完整控制台）和 `frontend/dist/intel.html`（独立情报页）。部署时将页面与 API 放在同源下。
 
@@ -127,11 +139,18 @@ npm.cmd run dev
 
 ### Modal 买前计算
 
-本地交易后端启用 Modal 时使用 `uv run --extra modal python -m backend.main`，在设置页启用云端计算，应用名默认为 `okx-market-intel`。Modal SDK 在运行后端的环境中读取授权。历史回放读取云端 Volume 的 `market_history`。
+本地交易后端启用 Modal 时使用 `uv run --extra modal python -m backend.main`，在设置页启用云端计算，应用名默认为 `okx-market-intel`。优先使用控制台保存的工作区凭证，未保存时读取 SDK 运行环境中的授权。历史回放读取云端 Volume 的 `market_history`。
 
 单剧本压测拆成 4 批，共 4,000 条路径。网格按参数组合并行。仅使用 CPU，`min_containers=0`、`scaledown_window=120`。云端调用不可用或超时后降级本地，单剧本计算 600 条路径。本地 `modal_usage.json` 按 UTC 月累计成功返回的函数运行时间，以每个工作进程 1 CPU 和 1 GiB 内存估算。达到预算的 80% 时提醒，达到预算后，新任务转为本地计算。止损、减仓与停机始终由交易后端和交易所执行。
 
 ## Docker 部署
+
+已有 Compose 部署在项目目录执行下列命令更新控制台，保留原有数据卷。更新会重启后端，重启期间本地触发器暂停。
+
+```powershell
+docker compose pull okx-console
+docker compose up -d --no-build okx-console
+```
 
 配置好 `.env` 后在仓库根目录执行 `docker compose up -d --build`。访问 [完整控制台](http://127.0.0.1:8000) 或[独立情报页](http://127.0.0.1:8000/intel.html)。挂载的 `/data` 保存交易和情报数据。仅运行独立情报服务可执行 `docker compose --profile intel up -d okx-intel`，默认端口 8001。
 

@@ -6,6 +6,11 @@ RUN npm ci
 COPY frontend/ ./
 RUN npm run build
 
+FROM python:3.12-slim AS agy-builder
+RUN apt-get update && apt-get install -y --no-install-recommends curl ca-certificates && \
+    curl -fsSL --retry 3 https://antigravity.google/cli/install.sh -o /tmp/install-agy.sh && \
+    bash /tmp/install-agy.sh --dir /opt/agy && /opt/agy/agy --version
+
 FROM python:3.12-slim
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
@@ -21,6 +26,7 @@ COPY pyproject.toml uv.lock ./
 RUN uv sync --frozen --no-dev --extra modal --no-install-project
 ENV PATH="/app/.venv/bin:$PATH"
 
+COPY --from=agy-builder /opt/agy/agy /usr/local/bin/agy
 COPY backend ./backend
 COPY intel ./intel
 COPY --from=frontend-builder /app/frontend/dist ./frontend/dist
@@ -30,6 +36,7 @@ RUN useradd --create-home --shell /usr/sbin/nologin appuser && \
     chown -R appuser:appuser /app /data
 
 USER appuser
+RUN agy --version && agy login --help 2>&1 | grep -q -- "--no-browser"
 EXPOSE 8000
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \

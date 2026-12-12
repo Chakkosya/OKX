@@ -44,7 +44,7 @@ it('renders automatic custody, scans without chat and omits manual and grid cont
   expect(screen.getByRole('img',{name:'账户净值曲线'})).toBeVisible()
   expect(screen.queryByText(/手动下单|提交订单|网格|活动挂单|回测|启动策略/)).not.toBeInTheDocument()
   await user.click(screen.getByText(/扫描全市场/))
-  expect(calls).toContainEqual(['/ai/analyze',{instruction:'',auto_execute:true}])
+  expect(calls).toContainEqual(['/ai/analyze',{instruction:'',auto_execute:true,background:true}])
   await user.click(screen.getByText('模拟币种标记价'))
   await user.type(screen.getByLabelText('合约'),instrument)
   await user.type(screen.getByLabelText('标记价'),'105')
@@ -169,4 +169,59 @@ it('requires two independent reviewers in strict mode and tests backup separatel
   await user.type(screen.getByLabelText('评审模型 2'),'counter')
   await user.click(screen.getByText('保存 AI 配置'))
   expect(calls[1][1]).toMatchObject({review_mode:'strict',voting:true,backup:{model:'reserve'}})
+})
+
+
+it('keeps both account logins visible with an OpenAI primary and exposes their authorization links',async () => {
+  const {user,calls} = setup({
+    '/integrations/ai/agy-status':{installed:true,version:'1.5',session:{state:'idle'}},
+    '/integrations/ai/agy-login/start':{state:'awaiting_code',running:true,auth_url:'https://accounts.google.com/auth'},
+    '/integrations/modal/status':{installed:true,state:'idle'},
+    '/integrations/modal/login':{running:true,auth_url:'https://modal.com/login',code:'ABCD'},
+  })
+  await user.click(screen.getByText('接入与风控设置'))
+  await user.click(await screen.findByRole('button',{name:'登录 AGY'}))
+  expect(await screen.findByText(/打开 Google 授权页/)).toHaveAttribute('href','https://accounts.google.com/auth')
+  await user.click(screen.getByText('登录 Modal'))
+  expect(await screen.findByText(/打开 Modal 授权页/)).toHaveAttribute('href','https://modal.com/login')
+  expect(screen.getByText('ABCD')).toBeVisible()
+  expect(calls.map(c=>c[0])).toEqual(['/integrations/ai/agy-login/start','/integrations/modal/login'])
+})
+
+it('saves confidence as a fraction, model-specific effort levels and custom strategy text',async () => {
+  const {user,calls} = setup()
+  await user.click(screen.getByText('接入与风控设置'))
+  const threshold=await screen.findByLabelText('最低置信度（%）')
+  await user.clear(threshold)
+  await user.type(threshold,'55')
+  await user.type(screen.getByLabelText('策略提示词'),'按量价判断')
+  await user.selectOptions(screen.getByLabelText('主模型思维强度'),'high')
+  await user.click(screen.getByText('添加备用模型'))
+  await user.type(screen.getByLabelText('备用模型名'),'backup')
+  await user.selectOptions(screen.getByLabelText('备用模型思维强度'),'low')
+  await user.click(screen.getByText('添加评审模型'))
+  await user.selectOptions(screen.getByLabelText('评审 1 思维强度'),'medium')
+  await user.click(screen.getByText('保存 AI 配置'))
+  expect(calls[0][1]).toMatchObject({confidence_threshold:.55,strategy_prompt:'按量价判断',reasoning_effort:'high',
+    backup:{reasoning_effort:'low'},voters:[{reasoning_effort:'medium'}]})
+})
+
+it('opens automatic logs and shows score gaps, news, execution and actual result',async () => {
+  const record = {audit_id:'abc',created_at:new Date().toISOString(),summary:'条件未满足',action:'hold',source:'automatic',
+    model_called:false,analysis:{},votes:[],tools:[],evidence:{market_diagnosis:'BTC 4H 缺最新收盘 K 线',candidate_comparison:{SOL:'距门槛差 4 个百分点'},
+    news:[{title:'订单簿异常',source:'市场',published_at:new Date().toISOString()}],remaining_blocks:[],degraded:[]}}
+  const closed = {...record,audit_id:'def',summary:'趋势延续',action:'create_trade_plan',
+    events:[{at:1,detail:'第一档止盈成交 5 张'}],trade:{instrument,direction:'long',strategy_type:'trend_pullback',closed_at:27,entry_price:'100',exit_price:'120',
+    exit_reason:'take_profit_final',net_pnl_usdt:'50',stress:{expected_value_usdt:'18'}}}
+  const {user} = setup({'/ai/logs?kind=all&q=&offset=0':{items:[record],total:1},
+    '/ai/logs?kind=closed&q=&offset=0':{items:[closed],total:1}})
+  await user.click(screen.getByText('托管日志'))
+  await user.click(await screen.findByText('条件未满足'))
+  expect(screen.getByText(/4H 缺最新/)).toBeVisible()
+  expect(screen.getByText(/距门槛差/)).toBeVisible()
+  expect(screen.getByText('订单簿异常')).toBeVisible()
+  await user.click(screen.getByText('已平仓复盘'))
+  await user.click(await screen.findByText('趋势延续'))
+  expect(screen.getByText(/第一档止盈成交/)).toBeVisible()
+  expect(screen.getByText(/实际净损益/)).toBeVisible()
 })

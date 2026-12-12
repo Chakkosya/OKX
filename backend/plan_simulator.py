@@ -1,5 +1,6 @@
 import asyncio
 from bisect import bisect_right
+from contextlib import contextmanager
 from decimal import Decimal as D
 from random import Random
 from statistics import mean, pstdev
@@ -270,20 +271,36 @@ def replay(job, history):
             "max_drawdown_pct": str(100 * dd) if values else None}
 
 
-def remote_map(app, name, jobs):
+@contextmanager
+def modal_client(credentials):
+    if not credentials:
+        yield None
+        return
     import modal
-    function = modal.Function.from_name(app, name)
-    if name == "simulate_trade_plan_batch" and len(jobs) == 1:
-        pieces = list(function.map([dict(jobs[0], shard=index) for index in range(4)]))
-        return [combine(pieces)]
-    return list(function.map(jobs))
+    client = modal.Client.from_credentials(*credentials)
+    try:
+        yield client
+    finally:
+        client.close()
+
+
+def remote_map(app, name, jobs, credentials=None):
+    import modal
+    with modal_client(credentials) as client:
+        function = modal.Function.from_name(app, name, client=client) if client else modal.Function.from_name(app, name)
+        if name == "simulate_trade_plan_batch" and len(jobs) == 1:
+            pieces = list(function.map([dict(jobs[0], shard=index) for index in range(4)]))
+            return [combine(pieces)]
+        return list(function.map(jobs))
 
 
 async def batch(jobs, *, app="", history=None, meter=None):
     name = "simulate_trade_plan_batch" if history is None else "replay_trade_plan_history"
     if app and (not meter or meter.available()):
         try:
-            rows = await asyncio.wait_for(asyncio.to_thread(remote_map, app, name, jobs), 8)
+            credentials = meter.t.store.modal_credentials() if meter else None
+            options = {"credentials": credentials} if credentials else {}
+            rows = await asyncio.wait_for(asyncio.to_thread(remote_map, app, name, jobs, **options), 8)
         except Exception:
             if meter:
                 meter.record([], failed=True)

@@ -65,13 +65,23 @@ class IntelService:
             "schema_version": "1.0", "timestamp": utc_iso(snapshot["scanned_at"]) if "scanned_at" in snapshot else None,
             "data_freshness_ok": fresh, "data_age_seconds": age, "degraded_sources": sorted(degraded),
             "scanned_count": snapshot.get("scanned_count", 0),
-            "universe": snapshot.get("universe", []), "technical": snapshot.get("technical", {}),
+            "selection": dict(threshold=config.min_confidence_threshold,
+                              freshness_limit=config.data_freshness_max_age_seconds,
+                              core_gaps=snapshot.get("core_gaps", []), calibration=snapshot.get("model_meta", {})),
+            "universe": [dict(r) for r in snapshot.get("universe", [])], "technical": snapshot.get("technical", {}),
             "min_avg_daily_volume_musd": config.min_avg_daily_volume_musd,
             "global_regime": snapshot.get("regime") or btc_regime(Market(), now),
             "macro_countdown": macro_countdown(config, now, remote),
             "black_swan_alerts": {"stablecoin_status": stablecoins, "news_alerts": news},
         }
         apply_risk_gate(context, snapshot.get("candidates", [])[:config.max_candidates], config.min_confidence_threshold)
+        active = {row["symbol"] for row in context["top_candidates"]}
+        for row in context["universe"]:
+            confidence = row.get("calibrated_confidence")
+            if confidence is not None and confidence < config.min_confidence_threshold:
+                row.update(selected=False, filter_note_zh="置信度未达到门槛")
+            elif row.get("selected") and row["symbol"] not in active:
+                row.update(selected=False, filter_note_zh="当前风控暂停新开仓" if not active else "已超出当前精选名额")
         return context
 
     def ai_context(self) -> dict:
@@ -106,16 +116,7 @@ class IntelService:
         now = self.clock()
         config = self.store.config()
         context = self._context(snapshot, config, now)
-        selected = {item["symbol"] for item in context["top_candidates"]}
-        universe = [
-            {**item, "selected": item["symbol"] in selected,
-             "filter_note_zh": ("当前风控暂停新开仓" if context["action_bias"] == "NO_TRADE"
-                                else "置信度未达到门槛" if item.get("calibrated_confidence") is not None
-                                and item["calibrated_confidence"] < config.min_confidence_threshold
-                                else "已超出当前精选名额")
-             if item["selected"] and item["symbol"] not in selected else item["filter_note_zh"]}
-            for item in snapshot.get("universe", [])
-        ]
+        universe = context["universe"]
         stamps = self.store.read("cooldowns", {})
         return {"ai_context": context, "universe": universe,
                 "cooldowns": {**{f"{kind}_remaining_sec": self._remaining(stamps, kind, now)
@@ -271,7 +272,7 @@ class IntelService:
                 current = self._context(snapshot, config, self.clock())
             await self._notify_changes(http, config, previous, current)
 
-    async def refresh(self, *, scheduled: bool = False) -> dict:
+    async def refresh(self, *, scheduled: bool = False, manual_scan: bool = False) -> dict:
         if not scheduled:
             await self._reserve("refresh")
         async with self.scan_lock:
@@ -280,7 +281,10 @@ class IntelService:
             previous = self.snapshot()
             scheduled_at = previous.get("scheduled_scan_at")
             if scheduled and scheduled_at is not None and now // 60 - scheduled_at // 60 < config.full_scan_minutes:
-                return self.dashboard()
+                fresh = data_freshness(previous.get("market_timestamp"), previous.get("core_market_failed", True),
+                                       config, now)[1]
+                if not manual_scan or fresh or now - scheduled_at < COOLDOWN_SECONDS:
+                    return self.dashboard()
             history = self.store.read("market_history", {})
             historical_symbols = {item["symbol"] for frame in history.get("frames", [])
                                   if frame["timestamp"] >= now - MAX_LOOKBACK_DAYS * DAY
@@ -309,7 +313,9 @@ class IntelService:
                 regime, factors, model = await asyncio.to_thread(analyze_market, market, as_of)
                 async with self.lock:
                     config = self.store.config()
-                    candidates, universe = select_candidates(market.universe, factors, model, config, market.prices)
+                    # Keep the ranked pool so a threshold change takes effect on the current snapshot.
+                    ranking = config.model_copy(update={"min_confidence_threshold": 0, "max_candidates": 10})
+                    candidates, universe = select_candidates(market.universe, factors, model, ranking, market.prices)
                     snapshot = self.snapshot()
                     observed_at = self.clock()
                     previous_context = self._context(snapshot, config, observed_at)
@@ -318,7 +324,8 @@ class IntelService:
                     snapshot.update(regime=regime, candidates=candidates, universe=universe,
                                     scanned_count=market.scanned_count, all_oi=market.all_oi,
                                     model_meta=model.metadata(), market_timestamp=market.market_timestamp,
-                                    core_market_failed=market.core_market_failed, degraded_sources=market.degraded_sources,
+                                    core_market_failed=market.core_market_failed, core_gaps=market.core_gaps,
+                                    degraded_sources=market.degraded_sources,
                                     scanned_at=as_of, remote_calendar_url=calendar_url,
                                     remote_events=[event.model_dump(mode="json") for event in macro])
                     if scheduled:

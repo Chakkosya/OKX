@@ -18,7 +18,7 @@ def test_schema_and_public_endpoints(intel_service, exchange_feed):
         assert set(context) == {"schema_version", "timestamp", "data_freshness_ok", "data_age_seconds",
                                 "degraded_sources", "global_regime", "risk_gate", "macro_countdown",
                                 "black_swan_alerts", "action_bias", "top_candidates", "universe", "technical",
-                                "min_avg_daily_volume_musd", "scanned_count"}
+                                "min_avg_daily_volume_musd", "scanned_count", "selection"}
         assert set(context["global_regime"]) == {
             "light", "state", "state_label_zh", "risk_score_0_100", "high_vol_prob_24h", "high_vol_prob_72h",
             "fear_greed_index", "fear_greed_label", "btc_price", "etf_7d_summary",

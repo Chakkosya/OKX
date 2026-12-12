@@ -13,6 +13,7 @@ from backend.api import protected, public, stream
 from backend.auth import Auth
 from backend.config import Settings
 from backend.integrations.agy_login import AgyLoginManager
+from backend.integrations.modal_login import ModalLogin
 from backend.integrations.ai_engine import AiEngine
 from backend.integrations.ai_trader import AiTraderService
 from backend.integrations.store import IntegrationStore
@@ -41,6 +42,7 @@ def create_app(settings: Settings | None = None, dist_dir: Path | None = None) -
         ai_trader = AiTraderService(service, store, ai_engine)
         application.state.integrations = store
         application.state.agy_login = agy_login
+        application.state.modal_login = ModalLogin(store)
         application.state.ai_engine = ai_engine
         application.state.trading = service
         application.state.ai_trader = ai_trader
@@ -54,6 +56,11 @@ def create_app(settings: Settings | None = None, dist_dir: Path | None = None) -
             task.cancel()
             with suppress(asyncio.CancelledError):
                 await task
+            if ai_trader.task and not ai_trader.task.done():
+                ai_trader.task.cancel()
+                with suppress(asyncio.CancelledError):
+                    await ai_trader.task
+            await application.state.modal_login.cancel()
             await agy_login.close()
             await service.exchange.close()
 

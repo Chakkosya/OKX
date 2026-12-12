@@ -3,7 +3,6 @@ import ipaddress
 import json
 import os
 import re
-import shutil
 import time
 from collections.abc import Callable
 from pathlib import Path
@@ -12,7 +11,7 @@ from urllib.parse import urlsplit
 
 import httpx
 
-from backend.integrations.store import AiConfig
+from backend.integrations.store import AiConfig, resolve_agy_binary
 from backend.okx.models import TradingError
 
 MODEL_NAME_RE = re.compile(r"^[A-Za-z0-9._:-]{1,128}$")
@@ -20,17 +19,28 @@ METADATA_HOSTS = {"metadata.google.internal", "metadata.goog", "instance-data"}
 LOCAL_HOSTS = {"localhost", "127.0.0.1", "::1"}
 
 
-def resolve_agy_binary(binary_path: str) -> str | None:
-    """Resolve an executable path for the agy CLI without invoking a shell."""
-    candidate = (binary_path or "agy").strip()
-    if not candidate:
-        return None
-    if os.path.sep in candidate or (os.path.altsep and os.path.altsep in candidate):
-        path = Path(candidate)
-        if path.is_file():
-            return str(path)
-        return None
-    return shutil.which(candidate)
+def agy_environment(home: Path) -> dict[str, str]:
+    home = home.resolve()
+    home.mkdir(parents=True, exist_ok=True)
+    env = dict(os.environ, HOME=str(home))
+    if os.name == "nt":
+        env.update(USERPROFILE=str(home), APPDATA=str(home / "AppData/Roaming"),
+                   LOCALAPPDATA=str(home / "AppData/Local"))
+    return env
+
+
+def gemini_thinking(model: str, effort: str) -> dict:
+    if effort == "auto":
+        return {}
+    if model.startswith("gemini-2.5"):
+        budgets = {"low": 1024, "medium": 4096, "high": 8192}
+        if "flash" in model:
+            budgets["none"] = 0
+        if effort in budgets:
+            return {"thinkingConfig": {"thinkingBudget": budgets[effort]}}
+    elif effort in ("low", "medium", "high") or (effort == "minimal" and "flash" in model):
+        return {"thinkingConfig": {"thinkingLevel": effort.upper()}}
+    raise TradingError("此 Gemini 模型不支持所选思维强度，请改用默认或调整档位", 400)
 
 
 def validate_openai_base_url(url: str) -> str:
@@ -181,7 +191,7 @@ class AiEngine:
         binary = resolve_agy_binary(config.agy_binary_path)
         if binary is None:
             raise TradingError(
-                "未检测到 agy CLI 可执行文件，请先安装 agy 或切换 Gemini / OpenAI API",
+                "找不到 AGY，请检查自定义路径或更新到内置 AGY 的镜像",
                 400,
             )
         model = config.model.strip()
@@ -189,23 +199,25 @@ class AiEngine:
             raise TradingError("模型名称格式无效", 400)
 
         prompt = f"{system_prompt.strip()}\n\n{user_prompt.strip()}".strip()
-        args = [binary, "-p", prompt, "--output-format", "json"]
+        args = [binary, "-p", prompt, "--output-format", "json", "--disable-slash-commands"]
+        if config.reasoning_effort != "auto":
+            if config.reasoning_effort == "minimal":
+                raise TradingError("AGY 不支持 minimal，请选择低或默认", 400)
+            args.extend(["--effort", config.reasoning_effort])
         if model:
             args.extend(["--model", model])
 
-        agy_home = data_dir / "agy-home"
-        agy_home.mkdir(parents=True, exist_ok=True)
-        env = os.environ.copy()
-        env["HOME"] = str(agy_home)
+        env = agy_environment(data_dir / "agy-home")
         if config.api_key:
             env["GEMINI_API_KEY"] = config.api_key
 
-        proc = await asyncio.create_subprocess_exec(
-            *args,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-            env=env,
-        )
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                *args, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+                env=env, cwd=env["HOME"],
+            )
+        except OSError:
+            raise TradingError("AGY 进程无法启动，请检查运行环境和可执行路径", 502) from None
         try:
             stdout_bytes, stderr_bytes = await asyncio.wait_for(
                 proc.communicate(), timeout=float(config.timeout_seconds),
@@ -248,7 +260,7 @@ class AiEngine:
         body = {
             "systemInstruction": {"parts": [{"text": system_prompt}]},
             "contents": [{"role": "user", "parts": [{"text": user_prompt}]}],
-            "generationConfig": {"temperature": 0.2},
+            "generationConfig": {**gemini_thinking(model, config.reasoning_effort)},
         }
         try:
             async with self._http_client_factory(timeout=float(config.timeout_seconds)) as http:
@@ -261,6 +273,9 @@ class AiEngine:
                 data = response.json()
         except httpx.TimeoutException:
             raise TradingError("Gemini API 请求超时", 504) from None
+        except httpx.HTTPStatusError as exc:
+            hint = "请检查模型名称与思维强度" if exc.response.status_code == 400 else "请检查密钥、网络或额度"
+            raise TradingError(f"Gemini HTTP {exc.response.status_code} · {hint}", 502) from None
         except (httpx.HTTPError, ValueError):
             raise TradingError("Gemini API 请求失败，请检查 API Key 或模型名称", 502) from None
 
@@ -269,7 +284,8 @@ class AiEngine:
             raise TradingError("Gemini API 未返回候选结果", 502)
         parts = candidates[0].get("content", {}).get("parts", [])
         text = "\n".join(
-            part.get("text", "") for part in parts if isinstance(part, dict) and isinstance(part.get("text"), str)
+            part.get("text", "") for part in parts if isinstance(part, dict) and not part.get("thought")
+            and isinstance(part.get("text"), str)
         ).strip()
         if not text:
             raise TradingError("Gemini API 返回内容为空", 502)
@@ -308,6 +324,11 @@ class AiEngine:
         }
         if responses:
             body = {"model": model, "instructions": system_prompt, "input": user_prompt, "store": False}
+        if config.reasoning_effort != "auto":
+            if responses:
+                body["reasoning"] = {"effort": config.reasoning_effort}
+            else:
+                body["reasoning_effort"] = config.reasoning_effort
         try:
             async with self._http_client_factory(timeout=float(config.timeout_seconds)) as http:
                 response = await http.post(endpoint, headers=headers, json=body)
@@ -327,6 +348,8 @@ class AiEngine:
                     429: "请求频率或额度受限"}.get(status, "上游服务异常")
             if code in ("insufficient_quota", "credit_balance_exhausted", "billing_hard_limit_reached"):
                 hint = "API 可用额度不足，请检查项目账单"
+            if status == 400 and config.reasoning_effort != "auto":
+                hint = "请检查模型支持的思维强度，可改用默认档位测试"
             if code == "model_not_found":
                 hint = "模型不存在或当前项目无权访问"
             if not isinstance(code, str) or not re.fullmatch(r"[a-z_]{3,60}", code):
@@ -337,9 +360,11 @@ class AiEngine:
         except ValueError:
             raise TradingError("AI 端点未返回 JSON，请核对 API 路径", 502) from None
 
+        if not isinstance(data, dict):
+            raise TradingError("AI 端点响应格式有误，请核对接口地址", 502)
         if responses:
-            text = "\n".join(part["text"] for item in data.get("output", []) if item.get("type") == "message"
-                             for part in item.get("content", []) if part.get("type") == "output_text")
+            text = "\n".join(part["text"] for item in data.get("output") or [] if isinstance(item, dict) and item.get("type") == "message"
+                             for part in item.get("content") or [] if isinstance(part, dict) and part.get("type") == "output_text" and isinstance(part.get("text"), str))
             if not text.strip():
                 raise TradingError("Responses API 未返回文本，请检查模型与输出状态", 502)
             return text.strip(), model
