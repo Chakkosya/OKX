@@ -71,7 +71,7 @@ def exchange_feed(clock, monkeypatch):
             price = "0.993" if flags["depeg"] and symbol == "USDT-USD" else "1.0"
             data = [{"instId": symbol, "last": price, "ts": str(ts - 1000)}]
         elif path.endswith("/candles"):
-            step = {"4H": FOUR_HOURS, "1Dutc": DAY, "1H": 3600}[params["bar"]]
+            step = {"4H": FOUR_HOURS, "1Dutc": DAY, "1H": 3600, "15m": 900}[params["bar"]]
             series = bars_until(int(now // step) * step, count=int(params["limit"]), step=step,
                                 trend=0.012 if step == DAY else
                                 0.006 if symbol in (ETH, SOL) and step == FOUR_HOURS else 0.002)

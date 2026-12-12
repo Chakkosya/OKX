@@ -1,12 +1,18 @@
 import asyncio
+from time import time
+from typing import Literal
 
 from fastapi import APIRouter, Depends, Request, Response, WebSocket, WebSocketDisconnect
-from pydantic import BaseModel, SecretStr
+from pydantic import BaseModel, Field, SecretStr
 
 from backend.auth import COOKIE, origin_allowed, require_auth
-from backend.okx.models import Money, Order, OrderRequest
+from backend.integrations.agy_login import AgyLoginManager
+from backend.integrations.ai_engine import AiEngine, validate_openai_base_url
+from backend.integrations.ai_trader import AiTraderService
+from backend.integrations.store import AiConfig, IntegrationStore, is_blank_or_masked
+from backend.integrations.ai_engine import resolve_agy_binary
+from backend.okx.models import Money, Order
 from backend.risk import RiskPatch
-from backend.strategy import GridPatch, StrategyId
 from backend.strategy.backtest import BacktestRequest, Comparison, compare
 from backend.trading import TradingService
 
@@ -20,11 +26,92 @@ class LoginRequest(BaseModel):
 
 
 class MarkRequest(BaseModel):
+    instrument: str = Field(pattern=r"^[A-Z0-9]+-USDT-SWAP$")
     price: Money
+
+
+class OkxSlotPatch(BaseModel):
+    api_key: SecretStr | None = None
+    api_secret: SecretStr | None = None
+    passphrase: SecretStr | None = None
+
+
+class OkxIntegrationsPatch(BaseModel):
+    demo: OkxSlotPatch | None = None
+    live: OkxSlotPatch | None = None
+    clear_demo: bool = False
+    clear_live: bool = False
+
+
+class OkxTestRequest(BaseModel):
+    target: Literal["demo", "live"]
+
+
+class OkxModeRequest(BaseModel):
+    mode: Literal["paper", "shadow", "okx_demo", "okx_live"]
+    confirm_phrase: str = ""
+    acknowledge_live_risk: bool = False
+
+
+class VoterPatch(BaseModel):
+    provider: Literal["agy_cli", "gemini_api", "openai_compatible"]
+    model: str
+    base_url: str = ""
+    api_key: SecretStr | None = None
+    agy_binary_path: str = "agy"
+    timeout_seconds: int = Field(30, ge=5, le=180)
+    saved_index: int | None = Field(None, ge=0)
+
+
+class AiIntegrationsPatch(BaseModel):
+    provider: Literal["agy_cli", "gemini_api", "openai_compatible"] | None = None
+    model: str | None = None
+    base_url: str | None = None
+    api_key: SecretStr | None = None
+    clear_api_key: bool = False
+    agy_binary_path: str | None = None
+    timeout_seconds: int | None = Field(default=None, ge=5, le=180)
+    execution_mode: Literal["advisory", "auto"] | None = None
+    allow_live_auto: bool | None = None
+    ai_risk_gate_enabled: bool | None = None
+    auto_wake: bool | None = None
+    voting: bool | None = None
+    backup: VoterPatch | None = None
+    clear_backup: bool = False
+    review_mode: Literal["balanced", "strict"] | None = None
+    modal_budget_usd: float | None = Field(None, gt=0, allow_inf_nan=False)
+    voters: list[VoterPatch] | None = Field(None, max_length=4)
+    modal_enabled: bool | None = None
+    modal_app: str | None = Field(None, pattern="^[a-zA-Z0-9_-]{1,64}$")
+
+
+class AgySubmitRequest(BaseModel):
+    code: str
+
+
+class AiAnalyzeRequest(BaseModel):
+    instruction: str = ""
+    auto_execute: bool = False
 
 
 def trading(request: Request) -> TradingService:
     return request.app.state.trading
+
+
+def integration_store(request: Request) -> IntegrationStore:
+    return request.app.state.integrations
+
+
+def agy_login_manager(request: Request) -> AgyLoginManager:
+    return request.app.state.agy_login
+
+
+def ai_engine_dep(request: Request) -> AiEngine:
+    return request.app.state.ai_engine
+
+
+def ai_trader_dep(request: Request) -> AiTraderService:
+    return request.app.state.ai_trader
 
 
 @public.get("/health")
@@ -65,49 +152,13 @@ async def account(service: TradingService = Depends(trading)):
 @protected.post("/account/paper-mark")
 async def paper_mark(body: MarkRequest, service: TradingService = Depends(trading)):
     async with service.lock:
-        return await service.update_paper_mark(body.price)
+        return await service.update_paper_mark(body.instrument, body.price)
 
 
 @protected.get("/orders")
 async def orders(service: TradingService = Depends(trading)) -> list[Order]:
     async with service.lock:
         return await service.exchange.open_orders()
-
-
-@protected.post("/orders", status_code=201)
-async def place(body: OrderRequest, service: TradingService = Depends(trading)) -> Order:
-    async with service.lock:
-        return await service.place(body)
-
-
-@protected.delete("/orders/{order_id}", status_code=204)
-async def cancel(order_id: str, service: TradingService = Depends(trading)):
-    async with service.lock:
-        await service.cancel(order_id)
-
-
-@protected.get("/strategies")
-async def strategies(service: TradingService = Depends(trading)):
-    async with service.lock:
-        return [strategy.view() for strategy in service.strategies.values()]
-
-
-@protected.patch("/strategies/{strategy_id}")
-async def patch_strategy(strategy_id: StrategyId, body: GridPatch, service: TradingService = Depends(trading)):
-    async with service.lock:
-        return service.patch_strategy(strategy_id, body)
-
-
-@protected.post("/strategies/{strategy_id}/start")
-async def start(strategy_id: StrategyId, service: TradingService = Depends(trading)):
-    async with service.lock:
-        return await service.start(strategy_id)
-
-
-@protected.post("/strategies/{strategy_id}/stop")
-async def stop(strategy_id: StrategyId, service: TradingService = Depends(trading)):
-    async with service.lock:
-        return await service.stop(strategy_id)
 
 
 @protected.get("/risk")
@@ -133,6 +184,278 @@ async def emergency_stop(service: TradingService = Depends(trading)):
 @protected.post("/backtest/compare")
 def backtest(body: BacktestRequest) -> Comparison:
     return compare(body)
+
+
+def _integrations_snapshot(store: IntegrationStore, service: TradingService) -> dict:
+    agy_installed = resolve_agy_binary(store.state.ai.agy_binary_path) is not None
+    return store.public_view(active_mode=service.mode, agy_installed=agy_installed)
+
+
+def _slot_dict(slot: OkxSlotPatch | None) -> dict[str, str | None] | None:
+    if slot is None:
+        return None
+    return {
+        "api_key": slot.api_key.get_secret_value() if slot.api_key is not None else None,
+        "api_secret": slot.api_secret.get_secret_value() if slot.api_secret is not None else None,
+        "passphrase": slot.passphrase.get_secret_value() if slot.passphrase is not None else None,
+    }
+
+
+@protected.get("/integrations")
+async def get_integrations(
+    store: IntegrationStore = Depends(integration_store),
+    service: TradingService = Depends(trading),
+):
+    return _integrations_snapshot(store, service)
+
+
+@protected.patch("/integrations/okx")
+async def patch_okx_integrations(
+    body: OkxIntegrationsPatch,
+    store: IntegrationStore = Depends(integration_store),
+    service: TradingService = Depends(trading),
+):
+    if (service.mode == "okx_demo" and (body.demo or body.clear_demo)
+            or service.mode == "okx_live" and (body.live or body.clear_live)):
+        from backend.okx.models import TradingError
+        raise TradingError("请切换到其他通道再修改正在使用的凭证")
+    store.update_okx(
+        demo=_slot_dict(body.demo),
+        live=_slot_dict(body.live),
+        clear_demo=body.clear_demo,
+        clear_live=body.clear_live,
+    )
+    service.changed()
+    return _integrations_snapshot(store, service)
+
+
+@protected.post("/integrations/okx/test")
+async def test_okx_integration(
+    body: OkxTestRequest,
+    service: TradingService = Depends(trading),
+):
+    return await service.test_okx_connection(body.target)
+
+
+@protected.post("/integrations/okx/mode")
+async def switch_okx_mode(
+    body: OkxModeRequest,
+    service: TradingService = Depends(trading),
+):
+    async with service.lock:
+        return await service.switch_mode(
+            body.mode,
+            confirm_phrase=body.confirm_phrase,
+            acknowledge_live_risk=body.acknowledge_live_risk,
+        )
+
+
+@protected.patch("/integrations/ai")
+async def patch_ai_integrations(
+    body: AiIntegrationsPatch,
+    store: IntegrationStore = Depends(integration_store),
+    service: TradingService = Depends(trading),
+):
+    service.generation += 1
+    target_provider = body.provider or store.state.ai.provider
+    validated_base_url = body.base_url
+    if body.base_url is not None and body.base_url.strip():
+        if target_provider == "openai_compatible":
+            validated_base_url = validate_openai_base_url(body.base_url)
+    voters = None
+    if body.voters is not None:
+        voters = [engine_config(v, store) for v in body.voters]
+    store.update_ai(
+        backup=engine_config(body.backup, store, backup=True) if body.backup else None,
+        clear_backup=body.clear_backup, review_mode=body.review_mode, modal_budget_usd=body.modal_budget_usd,
+        voters=voters, auto_wake=body.auto_wake, voting=body.voting, modal_enabled=body.modal_enabled,
+        modal_app=body.modal_app,
+        provider=body.provider,
+        model=body.model,
+        base_url=validated_base_url,
+        api_key=body.api_key.get_secret_value() if body.api_key is not None else None,
+        clear_api_key=body.clear_api_key,
+        agy_binary_path=body.agy_binary_path,
+        timeout_seconds=body.timeout_seconds,
+        execution_mode=body.execution_mode,
+        allow_live_auto=body.allow_live_auto,
+        ai_risk_gate_enabled=body.ai_risk_gate_enabled,
+    )
+    if service.runtime:
+        service.runtime.scan_requested.set()
+    service.changed()
+    return _integrations_snapshot(store, service)
+
+
+def engine_config(body, store, *, primary=False, backup=False):
+    old = store.state.ai if primary else AiConfig()
+    if backup:
+        old = store.state.backup or AiConfig()
+    elif not primary and body.saved_index is not None and body.saved_index < len(store.state.voters):
+        old = store.state.voters[body.saved_index]
+    url = validate_openai_base_url(body.base_url) if body.base_url and body.provider == "openai_compatible" else ""
+    key = body.api_key.get_secret_value().strip() if body.api_key else ""
+    if is_blank_or_masked(key) and (old.provider, old.base_url) == (body.provider, url):
+        key = old.api_key
+    return AiConfig(provider=body.provider, base_url=url, model=body.model.strip(), api_key=key,
+                    timeout_seconds=body.timeout_seconds, agy_binary_path=body.agy_binary_path)
+
+
+class EngineTest(VoterPatch):
+    primary: bool = True
+    backup: bool = False
+
+
+@protected.post("/integrations/ai/test")
+async def test_ai_integration(
+    body: EngineTest | None = None,
+    store: IntegrationStore = Depends(integration_store),
+    engine: AiEngine = Depends(ai_engine_dep),
+    trader: AiTraderService = Depends(ai_trader_dep),
+):
+    config = engine_config(body, store, primary=body.primary, backup=body.backup) if body else store.state.ai
+    result = await engine.test_connection(config, data_dir=store.data_dir)
+    state = store.state
+    if config in [state.ai, state.backup, *state.voters] or body is None or (
+            body.primary and trader.model_key(config) == trader.model_key(state.ai) and config.api_key == state.ai.api_key):
+        row = trader.health.setdefault(trader.model_key(config), {})
+        row.update(checked_at=time(), latency_ms=result["latency_ms"])
+        if result["ok"]:
+            row.update(last_success=time(), error="", failures=0)
+        else:
+            row.update(error=result["detail"], failures=row.get("failures", 0) + 1)
+        trader.trading.changed()
+    return result
+
+
+@protected.get("/integrations/ai/agy-status")
+async def agy_status(
+    store: IntegrationStore = Depends(integration_store),
+    manager: AgyLoginManager = Depends(agy_login_manager),
+):
+    return await manager.status(store.state.ai.agy_binary_path)
+
+
+@protected.post("/integrations/ai/agy-login/start")
+async def agy_login_start(
+    store: IntegrationStore = Depends(integration_store),
+    manager: AgyLoginManager = Depends(agy_login_manager),
+):
+    return await manager.start(store.state.ai.agy_binary_path)
+
+
+@protected.get("/integrations/ai/agy-login/status")
+async def agy_login_status(manager: AgyLoginManager = Depends(agy_login_manager)):
+    return manager.session_view()
+
+
+@protected.post("/integrations/ai/agy-login/submit")
+async def agy_login_submit(
+    body: AgySubmitRequest,
+    manager: AgyLoginManager = Depends(agy_login_manager),
+):
+    return await manager.submit_code(body.code)
+
+
+@protected.post("/integrations/ai/agy-login/cancel")
+async def agy_login_cancel(manager: AgyLoginManager = Depends(agy_login_manager)):
+    return await manager.cancel()
+
+
+class ProtectionRequest(BaseModel):
+    instrument: str | None = None
+
+
+@protected.get("/ai/monitor")
+async def monitor(trader: AiTraderService = Depends(ai_trader_dep)):
+    return trader.monitor()
+
+
+@protected.get("/control/status")
+async def control_status(service: TradingService = Depends(trading)):
+    return {"mode": service.mode, "control": service.engine.control, "warning": service.last_error,
+            "risk": service.risk.view()}
+
+
+@protected.post("/control/breakeven")
+async def breakeven(body: ProtectionRequest | None = None, service: TradingService = Depends(trading)):
+    async with service.lock:
+        return await service.engine.breakeven(body.instrument if body else None)
+
+
+@protected.post("/control/pause")
+async def pause(service: TradingService = Depends(trading)):
+    async with service.lock:
+        service.engine.pause()
+        return {"control": service.engine.control}
+
+
+@protected.post("/control/exit/{instrument}")
+async def exit_one(instrument: str, service: TradingService = Depends(trading)):
+    async with service.lock:
+        await service.engine.exit_one(instrument)
+        return {"pending": instrument in service.engine.state["exits"]}
+
+
+@protected.post("/control/stop-and-close")
+async def stop_and_close(service: TradingService = Depends(trading)):
+    async with service.lock:
+        service.engine.begin_stop()
+        if service.mode in ("paper", "shadow"):
+            await service.engine.drain()
+        return {"control": service.engine.control}
+
+
+@protected.post("/control/resume")
+async def resume(service: TradingService = Depends(trading)):
+    async with service.lock:
+        service.engine.resume()
+        return {"control": service.engine.control}
+
+
+@protected.get("/ai/plans")
+async def plans(service: TradingService = Depends(trading)):
+    return list(reversed(service.active)) + [p for p in reversed(service.engine.plans) if p not in service.active][:30]
+
+
+@protected.post("/ai/plans/{plan_id}/cancel")
+async def cancel_plan(plan_id: str, service: TradingService = Depends(trading)):
+    async with service.lock:
+        await service.engine.cancel(plan_id)
+        return {"status": "CANCELLED"}
+
+
+@protected.get("/journal")
+async def journal(service: TradingService = Depends(trading)):
+    async with service.lock:
+        return service.engine.journal.view(service.account or await service.reconcile(), service.risk)
+
+
+@protected.post("/ai/analyze")
+async def ai_analyze(
+    body: AiAnalyzeRequest,
+    trader: AiTraderService = Depends(ai_trader_dep),
+):
+    t = trader.trading
+    if body.auto_execute:
+        t.ensure_can_trade()
+    if t.runtime and not t.settings.ai_context_url and t.intel_context == t.runtime.intel.ai_context:
+        await t.runtime.intel.refresh(scheduled=True)
+        t.raw = await t.context()
+    return await trader.analyze(body.instruction, auto_execute=body.auto_execute)
+
+
+@protected.post("/ai/proposals/{proposal_id}/execute")
+async def ai_execute_proposal(
+    proposal_id: str,
+    trader: AiTraderService = Depends(ai_trader_dep),
+):
+    return await trader.execute_proposal(proposal_id)
+
+
+@protected.get("/ai/history")
+async def ai_history(trader: AiTraderService = Depends(ai_trader_dep)):
+    return trader.history()
 
 
 @stream.websocket("/ws/stream")

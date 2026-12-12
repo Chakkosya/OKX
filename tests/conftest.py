@@ -11,9 +11,10 @@ PASSPHRASE = "fixture-passphrase-E5F6"
 
 
 @pytest.fixture
-def settings():
+def settings(tmp_path):
     return Settings(
         _env_file=None, app_access_token=TOKEN, app_session_secret="fixture-session-secret",
+        app_data_dir=str(tmp_path / "app_data"),
         okx_execution_mode="paper", okx_simulated=True, okx_allow_live=False,
         okx_api_key=KEY, okx_api_secret=SECRET, okx_passphrase=PASSPHRASE,
     )

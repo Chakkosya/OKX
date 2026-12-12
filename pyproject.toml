@@ -1,7 +1,7 @@
 [project]
 name = "okx-quant"
 version = "0.1.0"
-description = "OKX demo and deterministic paper grid trading"
+description = "Isolated USDT perpetual portfolio automation for OKX"
 requires-python = ">=3.12"
 dependencies = [
     "fastapi>=0.115,<1",

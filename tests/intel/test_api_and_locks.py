@@ -17,7 +17,8 @@ def test_schema_and_public_endpoints(intel_service, exchange_feed):
         context = client.get("/api/v1/ai-context").json()
         assert set(context) == {"schema_version", "timestamp", "data_freshness_ok", "data_age_seconds",
                                 "degraded_sources", "global_regime", "risk_gate", "macro_countdown",
-                                "black_swan_alerts", "action_bias", "top_candidates"}
+                                "black_swan_alerts", "action_bias", "top_candidates", "universe", "technical",
+                                "min_avg_daily_volume_musd", "scanned_count"}
         assert set(context["global_regime"]) == {
             "light", "state", "state_label_zh", "risk_score_0_100", "high_vol_prob_24h", "high_vol_prob_72h",
             "fear_greed_index", "fear_greed_label", "btc_price", "etf_7d_summary",
@@ -48,9 +49,13 @@ def test_schema_and_public_endpoints(intel_service, exchange_feed):
         assert scan.status_code == 200
         assert scan.headers["Cache-Control"] == "no-store"
         assert scan.json()["ai_context"]["data_freshness_ok"]
+        assert "okx_market" not in scan.json()["ai_context"]["degraded_sources"]
         assert scan.json()["cooldowns"]["refresh_remaining_sec"] == 30
         assert client.get(f"{ROOT}/tracker").json()["records"]
         candidate = scan.json()["ai_context"]["top_candidates"][0]
+        feature = scan.json()["ai_context"]["technical"][candidate["symbol"]]
+        assert feature["h4"]["ema200"] and feature["daily"]["ema200"]
+        assert len(feature["returns_4h"]) == 42 and feature["funding_interval_hours"] == 8
         assert set(candidate) == {"symbol", "direction", "calibrated_confidence", "composite_score",
                                   "reference_price", "invalidation", "reasons_zh", "volatility_advice_zh", "metrics"}
         assert set(candidate["invalidation"]) == {"price", "rule_zh"}
@@ -147,7 +152,7 @@ def test_presets_macro_crud_and_notification_masking(intel_service, exchange_fee
         assert cleared["notifications"]["generic_webhook_url"] == ""
         assert not cleared["notifications"]["has_telegram"]
         assert not cleared["notifications"]["has_feishu"] and not cleared["notifications"]["has_dingtalk"]
-        invalid = client.patch(f"{ROOT}/config", json={"universe_size": 21})
+        invalid = client.patch(f"{ROOT}/config", json={"universe_size": 51})
         assert invalid.status_code == 422
         event = client.post(f"{ROOT}/macro-events", json={"title": "线下风险事件", "timestamp": utc_iso(NOW + 60)})
         assert event.status_code == 201
@@ -224,3 +229,14 @@ def test_stablecoin_boundary_not_sticky_and_dashboard_threshold_note(intel_servi
     notes = {row["symbol"]: row["filter_note_zh"] for row in board["universe"]}
     assert notes["ETH-USDT-SWAP"] == "入选精选"
     assert notes["SOL-USDT-SWAP"] == "置信度未达到门槛"
+
+
+def test_held_contract_indicators_are_private_and_do_not_extend_entry_pool(intel_service):
+    symbol = "BTC-USDT-SWAP"
+    features = asyncio.run(intel_service.holding_features({symbol: 99000}))
+    row = features[symbol]
+    assert row["daily"]["ema200"] and row["h4"]["rsi14"] is not None
+    assert len(row["returns_4h"]) == 42 and row["avg_daily_volume_musd"] > 0
+    assert row["calibrated_confidence"] is None
+    public = intel_service.ai_context()
+    assert not public["technical"] and not public["universe"]

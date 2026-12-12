@@ -1,261 +1,170 @@
-import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
+import { CustodyMonitor } from './CustodyMonitor'
+import { AiAssistantPanel } from './AiAssistantPanel'
 import { payload, type Api } from './api'
-import { Backtest } from './Backtest'
-import { number, type Account, type Order, type Risk, type Strategy } from './types'
+import { IntegrationsPanel } from './IntegrationsPanel'
+import { coin, direction, modes, number, percent, tone, type Account, type Decision, type Monitor, type Journal, type Plan } from './types'
 
-const modeLabel = { paper: '本地 Paper', okx_demo: 'OKX 模拟盘', okx_live: 'OKX 实盘' }
-const feedLabel = { connecting: '正在连接', online: '实时连接', offline: '连接已断开' }
-const riskFields = [
-  ['max_order_notional_usdt', '单笔限额 (USDT)'],
-  ['max_total_exposure_usdt', '总敞口上限 (USDT)'],
-  ['max_daily_loss_usdt', '日亏损上限 (USDT)'],
-] as const
-
-function values(event: FormEvent<HTMLFormElement>) {
-  event.preventDefault()
-  return Object.fromEntries(new FormData(event.currentTarget))
+function Curve({ journal }: {journal: Journal}) {
+  const points = journal.curve
+  const values = points.map(p => Number(p.equity))
+  const lo = Math.min(...values), hi = Math.max(...values)
+  const coords = values.map((v, i) => [i * 600 / Math.max(1, values.length - 1), hi === lo ? 58 : 108 - 100 * (v - lo) / (hi - lo)])
+  const path = coords.map(([x,y],i) => (i ? 'L' : 'M') + x + ' ' + y).join(' ')
+  return <div className="curve">
+    <div className="section-head"><strong>净值曲线</strong><small>USDT · {number(lo)} – {number(hi)}</small></div>
+    <svg viewBox="0 0 600 120" preserveAspectRatio="none" role="img" aria-label="账户净值曲线">
+      <defs><linearGradient id="growth" x1="0" x2="0" y1="0" y2="1"><stop stopColor="currentColor" stopOpacity=".24"/><stop offset="1" stopColor="currentColor" stopOpacity="0"/></linearGradient></defs>
+      {[10,58,108].map(y => <path key={y} stroke="var(--border)" strokeDasharray="4 5" d={'M0 '+y+' H600'}/>)}
+      <path d={path+' L600 120 H0 Z'} fill="url(#growth)"/>
+      <path d={path} fill="none" stroke="currentColor" strokeWidth="2.2" vectorEffect="non-scaling-stroke"/>
+    </svg>
+    <div className="section-head"><small>胜率 {percent(journal.win_rate)}</small><small>盈亏比 {number(journal.payoff_ratio)}</small><small>最大回撤 {number(journal.max_drawdown_pct)}%</small></div>
+  </div>
 }
 
 export function Dashboard({ api, logout }: { api: Api; logout: () => Promise<void> }) {
+  const [settings, setSettings] = useState(false)
   const [account, setAccount] = useState<Account>()
-  const [orders, setOrders] = useState<Order[]>()
-  const [strategies, setStrategies] = useState<Strategy[]>()
-  const [risk, setRisk] = useState<Risk>()
-  const [feed, setFeed] = useState<keyof typeof feedLabel>('connecting')
-  const [loadError, setLoadError] = useState('')
-  const [feedback, setFeedback] = useState<{ message: string; error: boolean }>()
+  const [journal, setJournal] = useState<Journal>()
+  const [plans, setPlans] = useState<Plan[]>([])
+  const [history, setHistory] = useState<Decision[]>([])
+  const [monitor, setMonitor] = useState<Monitor>()
+  const [error, setError] = useState('')
+  const [message, setMessage] = useState('')
+  const [online, setOnline] = useState(false)
   const [busy, setBusy] = useState(false)
-  const [stopping, setStopping] = useState(false)
-  const refreshingRef = useRef(false)
-  const pendingRefreshRef = useRef(false)
-  const mountedRef = useRef(false)
-  const apiRef = useRef(api)
-  const tradeDisabled = !account || !risk || risk.kill_switch || risk.daily_halt || risk.cancel_pending
-
+  const [control, setControl] = useState<Account['control']>()
+  const [closing, setClosing] = useState(false)
+  const requestId = useRef(0)
   const refresh = useCallback(async () => {
-    if (!mountedRef.current) return
-    if (refreshingRef.current) {
-      pendingRefreshRef.current = true
-      return
-    }
-    refreshingRef.current = true
+    const id = ++requestId.current
     try {
-      do {
-        pendingRefreshRef.current = false
-        const read = apiRef.current
-        const [nextAccount, nextOrders, nextStrategies, nextRisk] = await Promise.allSettled([
-          read<Account>('/account'), read<Order[]>('/orders'), read<Strategy[]>('/strategies'), read<Risk>('/risk'),
-        ])
-        if (!mountedRef.current || read !== apiRef.current) continue
-        if (nextAccount.status === 'fulfilled') setAccount(nextAccount.value)
-        if (nextOrders.status === 'fulfilled') setOrders(nextOrders.value)
-        if (nextStrategies.status === 'fulfilled') setStrategies(nextStrategies.value)
-        if (nextRisk.status === 'fulfilled') setRisk(nextRisk.value)
-        const failure = [nextAccount, nextOrders, nextStrategies, nextRisk].find(result => result.status === 'rejected')
-        setLoadError(failure ? (failure.reason instanceof Error ? failure.reason.message : '控制台数据暂不可用') : '')
-      } while (mountedRef.current && pendingRefreshRef.current)
-    } finally {
-      refreshingRef.current = false
-    }
-  }, [])
+      const status = await api<{control:Account['control']}>('/control/status')
+      if (id !== requestId.current) return
+      setControl(status.control)
+      const [a,j,p,h,m] = await Promise.all([api<Account>('/account'), api<Journal>('/journal'),
+        api<Plan[]>('/ai/plans'), api<Decision[]>('/ai/history'), api<Monitor>('/ai/monitor')])
+      if (id !== requestId.current) return
+      setControl(a.control)
+      setAccount(a)
+      setJournal(j)
+      setPlans(p)
+      setHistory(h)
+      setMonitor(m)
+      setError('')
+    } catch (e) { setError((e as Error).message) }
+  }, [api])
 
   useEffect(() => {
-    mountedRef.current = true
-    apiRef.current = api
-    let socket: WebSocket
-    let timer: number
+    void refresh()
+    let socket: WebSocket, retry: number
     let closed = false
     function connect() {
-      const scheme = location.protocol === 'https:' ? 'wss:' : 'ws:'
-      socket = new WebSocket(`${scheme}//${location.host}/ws/stream`)
-      socket.onopen = () => setFeed('online')
-      socket.onmessage = () => { void refresh() }
+      socket = new WebSocket((location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + '/ws/stream')
+      socket.onopen = () => setOnline(true)
+      socket.onmessage = () => void refresh()
       socket.onclose = () => {
-        if (closed) return
-        setFeed('offline')
-        void refresh()
-        timer = window.setTimeout(() => { setFeed('connecting'); connect() }, 2500)
+        if (!closed) { setOnline(false); retry = window.setTimeout(connect, 3000) }
       }
     }
-    void refresh()
     connect()
-    return () => {
-      closed = true
-      mountedRef.current = false
-      clearTimeout(timer)
-      socket.onopen = socket.onmessage = socket.onclose = null
-      socket.close()
-    }
-  }, [api, refresh])
+    const poll = window.setInterval(() => { if (socket.readyState !== 1) void refresh() }, 5000)
+    return () => { closed = true; clearTimeout(retry); clearInterval(poll); socket.close() }
+  }, [refresh])
 
-  async function act(operation: () => Promise<unknown>, success: string, refreshAfter = true) {
-    setBusy(true)
-    setFeedback(undefined)
+  const stopping = closing || control === 'STOP_CLOSING'
+  const stopped = control === 'STOPPED'
+  const paused = control === 'PAUSED'
+  async function act(path: string, body: object = {}) {
+    const stop = path === '/control/stop-and-close'
+    if (path.startsWith('/control/exit/') && !window.confirm('确认仅退出 '+path.split('/').pop()+' 的全部仓位？')) return
+    if (stop && !window.confirm('确认停止交易并一键全平？将撤销当前通道所有合约挂单，平掉全部逐仓合约，包括外部持仓。')) return
+    if (stop) setClosing(true)
+    setBusy(true); setMessage('')
     try {
-      await operation()
-      if (success) setFeedback({ message: success, error: false })
-    } catch (failure) {
-      setFeedback({ message: failure instanceof Error ? failure.message : '操作失败', error: true })
-    } finally {
-      setBusy(false)
-      if (refreshAfter) void refresh()
-    }
-  }
-
-  function place(event: FormEvent<HTMLFormElement>) {
-    const data = values(event)
-    void act(() => api('/orders', payload('POST', { ...data, price: data.price || null })), '已提交订单')
-  }
-
-  function saveRisk(event: FormEvent<HTMLFormElement>) {
-    const data = values(event)
-    void act(() => api('/risk', payload('PATCH', data)), '已保存风控限额')
-  }
-
-  async function emergencyStop() {
-    setStopping(true)
-    setFeedback(undefined)
-    try {
-      const result = await api<{ cancelled: number }>('/risk/emergency-stop', { method: 'POST' })
-      setFeedback({ message: `已停机，处理撤单 ${result.cancelled} 笔`, error: false })
-    } catch (failure) {
-      setFeedback({ message: failure instanceof Error ? failure.message : '紧急全撤请求失败', error: true })
-    } finally {
-      setStopping(false)
+      const result = await api<{results?: {instrument:string;detail:string}[]}>(path, payload('POST', body))
+      if (result.results) setMessage(result.results.map(r => coin(r.instrument)+' · '+r.detail).join('　') || '当前没有可保护的仓位')
+      await refresh()
+    } catch (e) {
+      setMessage((e as Error).message)
       void refresh()
     }
+    finally { setBusy(false); setClosing(false) }
   }
-
-  return (
-    <>
-      <header className="topbar">
-        <div className="top-inner">
-          <div className="brand"><span aria-hidden="true" className="brand-symbol">Q</span><span>OKX 量化控制台</span></div>
-          <nav aria-label="控制台导航"><a href="#account">账户</a><a href="#strategies">策略</a><a href="#backtest">回测</a></nav>
-          <div className="top-actions">
-            <span className={`connection ${feed}`} role="status"><i />{feedLabel[feed]}</span>
-            <button disabled={busy} type="button" onClick={() => void act(logout, '', false)}>退出 / 锁定</button>
+  const risk = account?.risk
+  const cooling = risk && risk.cooldown_until * 1000 > Date.now()
+  const state = stopping ? '正在确认全平…' : stopped ? '已安全全平并停机' : paused ?
+    risk?.profit_halt ? '日内利润回撤保护' : risk?.daily_halt ? '日亏损熔断' : risk?.weekly_halt ? '7 日回撤熔断' : (risk?.loss_streak ?? 0) >= 3 ? '连续止损暂停托管' : '已暂停新开仓' :
+    cooling ? '连亏冷静期 · 至 ' + new Date(risk.cooldown_until * 1000).toLocaleTimeString() :
+    !account ? '等待账户数据' :
+    account?.auto ? '全自动托管中' : account?.ai_execution_mode === 'auto' ? '自动唤醒未运行' : '审批模式'
+  return <>
+    <header className="topbar"><div className="top-inner">
+      <div className="brand"><span className="brand-symbol">Q</span> OKX 量化托管</div>
+      <nav className="console-tabs" aria-label="控制台导航">
+        <button aria-pressed={!settings} onClick={() => setSettings(false)}>收益与 AI 托管</button>
+        <button aria-pressed={settings} onClick={() => setSettings(true)}>接入与风控设置</button>
+      </nav>
+      <div className="top-actions"><span className={'connection '+(online ? 'online' : 'offline')}><i/>{online ? '实时连接' : '重新连接中'}</span>
+        <button onClick={() => void logout().catch(e => setError(e.message))}>退出 / 锁定</button></div>
+    </div></header>
+    <main className="workspace console">
+      {error && <div className="notice error" role="alert">{error} <button onClick={refresh}>刷新</button></div>}
+      {settings ? <IntegrationsPanel api={api} onRefresh={refresh}/> : <>
+        <section className="panel portfolio">
+          <div className="section-head">
+            <div className="mode-group"><span className={'mode '+(account?.mode === 'okx_live' ? 'live':'')}>{account ? modes[account.mode] : '读取中'}</span>
+              <small>USDT 永续 · 逐仓</small></div>
+            <small>{account?.feed === 'rest' ? 'REST 备用行情' : account?.feed === 'ws' ? 'WebSocket 行情' : account?.feed === 'paper' ? '本地行情' : '等待行情'}</small>
           </div>
-        </div>
-      </header>
-      <main className="workspace">
-        <section id="account" aria-labelledby="account-title">
-          <div className="overview-heading">
-            <div><h1 id="account-title">账户总览</h1><p>BTC-USDT 现货 · USDT 计价</p></div>
-            <div className="mode-group">
-              <span className={`mode ${account?.mode === 'okx_live' ? 'live' : ''}`}>{account ? modeLabel[account.mode] : '读取交易模式…'}</span>
-              <span className="tag">{account ? `OKX 密钥${account.okx_credentials_configured ? '已配置' : '未配置'}` : '读取密钥状态…'}</span>
+          <div className="balance-grid">
+            <div><small>账户总净值 · USDT</small><h1>{number(account?.net_equity_usdt)}</h1>
+              <div className="metrics">{[
+                ['累计净收益', journal?.total_pnl_usdt, journal?.total_pct],
+                ['今日收益', journal?.daily_pnl_usdt, journal?.daily_pct],
+                ['净浮盈亏', account?.net_open_usdt],
+              ].map(([label,value,pct]) => <div key={label}><small>{label}</small>
+                <strong className={tone(value)}>{number(value)}</strong>{pct != null && <small>{number(pct)}%</small>}</div>)}</div>
             </div>
+            {journal && <Curve journal={journal}/>}
           </div>
-          <div className="stats">
-            <div className="stat highlighted"><span>账户净值 · USDT</span><strong>{number(account?.net_equity_usdt)}</strong></div>
-            <div className="stat"><span>现金余额 · USDT</span><strong>{number(account?.cash_usdt)}</strong></div>
-            <div className="stat"><span>BTC 持仓</span><strong>{number(account ? account.positions[0]?.size ?? '0' : undefined, 8)}</strong>
-              {account?.positions[0] && <small>≈ {number(account.positions[0].notional_usdt)} USDT</small>}</div>
-            <div className="stat"><span>标记价 · USDT</span><strong>{number(account?.mark_price)}</strong></div>
+          <div className="holding-head"><h2>当前持仓 <small>{account?.positions.length ?? '—'}</small></h2>
+            {account?.mode === 'paper' && <details><summary>模拟币种标记价</summary>
+              <form className="inline-form" onSubmit={e => {
+                e.preventDefault()
+                const data = new FormData(e.currentTarget)
+                void act('/account/paper-mark', { instrument: String(data.get('instrument')).trim().toUpperCase(), price: data.get('price') })
+              }}><input name="instrument" aria-label="合约" required placeholder="SOL-USDT-SWAP"/>
+                <input name="price" aria-label="标记价" type="number" step="any" min="0" required placeholder="标记价"/>
+                <button disabled={busy}>应用</button></form></details>}
           </div>
+          <div className="holdings">{account?.positions.map(p => <article className="inset" key={p.instrument}>
+            <div className="section-head"><h3>{coin(p.instrument)}　<span className={p.side === 'long' ? 'green' : 'red'}>{direction(p.side)} {p.leverage}×</span> <small>{p.contracts} 张</small></h3>
+              {p.breakeven_protected && <span className="mode">已保本保护</span>}
+              <button disabled={busy || stopping} onClick={() => act('/control/breakeven', { instrument:p.instrument })}>移至保本</button>
+              <button className="exit-one" disabled={busy || stopping || monitor?.exits?.includes(p.instrument)} onClick={() => act('/control/exit/'+p.instrument)}>
+                {monitor?.exits?.includes(p.instrument) ? '退出确认中' : '单币退出'}</button></div>
+            <div className="metrics">{[['开仓均价', p.entry_price], ['标记价',p.mark_price], ['浮盈亏',p.unrealized_pnl_usdt],
+              ['生效止损',p.effective_stop_loss], ['预估强平',p.liquidation_price]].map(([k,v]) =>
+              <div key={k}><small>{k}</small><strong className={k === '浮盈亏' ? tone(v) : ''}>{number(v, 10)}</strong></div>)}</div>
+          </article>)}</div>
+          {account && !account.positions.length && <p className="empty">当前空仓观望</p>}
         </section>
-        {loadError && <p className="notice error" role="alert">{loadError} <button onClick={() => void refresh()}>刷新</button></p>}
-        {feedback && <p className={`notice ${feedback.error ? 'error' : 'green'}`} role={feedback.error ? 'alert' : 'status'}>{feedback.message}</p>}
-        <div className="trade-layout">
-          <section className="panel">
-            <div className="section-head"><h2>手动下单</h2><span className="tag">BTC-USDT</span></div>
-            <form onSubmit={place}>
-              <div className="form-grid">
-                <label>方向<select name="side"><option value="buy">买入</option><option value="sell">卖出</option></select></label>
-                <label>数量 (BTC)<input name="size" type="number" min="0.00000001" step="any" defaultValue="0.01" required /></label>
-              </div>
-              <label>限价 (USDT)<input name="price" type="number" min="0.00000001" step="any" placeholder="留空提交市价单" /></label>
-              <button className="primary" disabled={busy || stopping || tradeDisabled}>提交订单</button>
-            </form>
-            {account?.mode === 'paper' && (
-              <form className="paper-controls" onSubmit={event => {
-                const data = values(event)
-                void act(() => api('/account/paper-mark', payload('POST', data)), '已更新 Paper 行情')
-              }}>
-                <label>Paper 标记价<input name="price" type="number" min="0.00000001" step="any" placeholder={account.mark_price} required /></label>
-                <button disabled={busy}>应用</button>
-              </form>
-            )}
-          </section>
-          <section className="panel">
-            <div className="section-head"><h2>活动挂单</h2><span className="tag">{orders?.length ?? '—'} 笔</span></div>
-            {orders?.length ? (
-              <div className="table-wrap"><table>
-                <thead><tr><th scope="col">编号</th><th scope="col">方向</th><th scope="col">限价</th><th scope="col">成交 / 数量 (BTC)</th><th scope="col">操作</th></tr></thead>
-                <tbody>{orders.map(order => (
-                  <tr key={order.id}><td className="mono">{order.id}</td><td className={order.side === 'buy' ? 'green' : 'red'}>{order.side === 'buy' ? '买入' : '卖出'}</td>
-                    <td>{number(order.price)}</td><td>{number(order.filled_size, 8)} / {number(order.size, 8)}</td>
-                    <td><button disabled={busy} aria-label={`撤单 ${order.id}`}
-                      onClick={() => void act(() => api(`/orders/${encodeURIComponent(order.id)}`, { method: 'DELETE' }), '已撤单')}>撤单</button></td></tr>
-                ))}</tbody>
-              </table></div>
-            ) : <p className="empty">{orders ? '暂无活动挂单' : '正在读取挂单…'}</p>}
-          </section>
-        </div>
-        <div className="strategy-layout">
-          <section className="panel" id="strategies">
-            <div className="section-head"><h2>网格策略</h2></div>
-            <div className="strategy-list">
-              {strategies?.map(strategy => {
-                const isStopAction = strategy.running || strategy.active_orders > 0
-                return (
-                <article className="strategy" key={strategy.id}>
-                  <div className="section-head"><h3>{strategy.name}</h3><span className={`tag ${strategy.running ? 'green' : ''}`}>{strategy.running ? '运行中' : isStopAction ? '待撤单' : '已停止'}</span></div>
-                  {strategy.running && <p className="muted">当前间距 {number(strategy.active_spacing_bps)} bps · {strategy.active_orders} 个跟踪订单</p>}
-                  <form key={JSON.stringify(strategy.params)} onSubmit={event => {
-                    const data = values(event)
-                    void act(() => api(`/strategies/${strategy.id}`, payload('PATCH', data)), '已保存策略参数')
-                  }}>
-                    <fieldset disabled={busy || isStopAction}>
-                      <label>网格层数<input name="levels" type="number" min="1" max="10" defaultValue={strategy.params.levels} required /></label>
-                      <label>间距 (bps)<input name="spacing_bps" type="number" min="10" max="500" defaultValue={strategy.params.spacing_bps} required /></label>
-                      <label>每格 (BTC)<input name="order_size" type="number" min="0.00000001" step="any" defaultValue={strategy.params.order_size} required /></label>
-                      <button>保存参数</button>
-                    </fieldset>
-                    <button type="button" className={isStopAction ? '' : 'primary'} disabled={busy || stopping || (!isStopAction && tradeDisabled)}
-                      onClick={() => void act(() => api(`/strategies/${strategy.id}/${isStopAction ? 'stop' : 'start'}`, { method: 'POST' }), '')}>
-                      {strategy.running ? '停止策略' : isStopAction ? '重试停止' : '启动策略'}
-                    </button>
-                  </form>
-                  {strategy.message && <p className="error">{strategy.message}</p>}
-                </article>
-                )
-              })}
-            </div>
-          </section>
-          <section className="panel" aria-labelledby="risk-title">
-            <div className="section-head"><h2 id="risk-title">风控</h2><span className={`tag ${risk?.kill_switch || risk?.daily_halt ? 'red' : 'green'}`}>{!risk ? '读取中' : risk.daily_halt ? '日亏损熔断' : risk.kill_switch ? '已停机' : '交易开放'}</span></div>
-            <p className="risk-pnl">当日损益 <strong className={Number(risk?.daily_pnl_usdt) < 0 ? 'red' : 'green'}>{number(risk?.daily_pnl_usdt)} USDT</strong></p>
-            {risk && (
-              <form key={riskFields.map(([field]) => risk[field]).join('|')} onSubmit={saveRisk}>
-                {riskFields.map(([name, label]) => (
-                  <label key={name}>{label}<input name={name} type="number" min="0.00000001" step="any" defaultValue={risk[name]} required /></label>
-                ))}
-                <button disabled={busy}>保存限额</button>
-              </form>
-            )}
-            <div className="risk-actions">
-              <button disabled={busy || stopping || !risk || risk.cancel_pending} aria-pressed={risk?.kill_switch ?? false}
-                onClick={() => void act(() => api('/risk', payload('PATCH', { kill_switch: !risk?.kill_switch })), '')}>
-                {risk?.kill_switch ? '关闭 Kill Switch' : '开启 Kill Switch'}
-              </button>
-              <button className="danger" disabled={stopping} onClick={() => void emergencyStop()}>
-                {stopping ? '正在全撤…' : '紧急全撤 / 停机'}
-              </button>
-            </div>
-            {risk?.cancel_pending && <p className="error">等待确认撤单</p>}
-            {risk?.ai_risk_gate?.enabled && (
-              <p className={risk.ai_risk_gate.allow_new_entries ? 'muted' : 'error'}>
-                {risk.ai_risk_gate.allow_new_entries
-                  ? '情报风控闸门：允许新开仓'
-                  : `情报风控闸门暂停新开仓：${risk.ai_risk_gate.halt_reasons?.join('、') || '市场风控暂停新开仓'}`}
-              </p>
-            )}
-          </section>
-        </div>
-        <Backtest api={api} />
-      </main>
-    </>
-  )
+        <section className="panel safety" aria-label="全局保护">
+          <div className="section-head"><h2 role="status">{state}</h2><div className="mode-group">
+            {control === 'RUNNING' && <button disabled={busy || stopping} onClick={() => act('/control/pause')}>暂停新开仓</button>}
+            {stopped || paused ? <button className="primary" disabled={busy || risk?.daily_halt || risk?.profit_halt} onClick={() => act('/control/resume')}>恢复 AI 托管</button> : null}
+            <button className="protect" disabled={busy || stopping || !account?.positions.length} onClick={() => act('/control/breakeven')}>一键全仓保本（浮盈锁成本价）</button>
+            <button className="danger" disabled={stopping} onClick={() => act('/control/stop-and-close')}>停止交易并一键全平</button>
+          </div></div>
+          <CustodyMonitor data={monitor} account={account} decisions={history} plans={plans}/>
+          {account?.warning && <p className="error" role="alert">{account.warning}</p>}
+          {message && <p role="status">{message}</p>}
+        </section>
+        <AiAssistantPanel api={api} account={account} latest={history[0]} plans={plans} journal={journal} refresh={refresh}
+          openSettings={() => setSettings(true)} disabled={!!(stopping || stopped || paused || cooling)}/>
+      </>}
+    </main>
+  </>
 }

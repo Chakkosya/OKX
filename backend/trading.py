@@ -1,62 +1,116 @@
 import asyncio
-import logging
-import uuid
-from collections import deque
+import time
+from pydantic import TypeAdapter
 from collections.abc import Callable
 from decimal import Decimal
 
 import httpx
 
 from backend.config import Settings
+from backend.integrations.store import IntegrationStore, OkxTarget, TradingMode
 from backend.okx.client import OkxRestClient
-from backend.okx.models import INSTRUMENT, ZERO, Account, Order, OrderRequest, TradingError
+from backend.okx.models import Account, Position, TradingError
 from backend.okx.paper import PaperExchangeAdapter
-from backend.risk import RiskManager, RiskPatch, RiskViolation, exposure, remaining_notional
-from backend.strategy import AdaptiveGridStrategy, FixedGridStrategy, GridPatch, Rung, round_down
+from backend.risk import RiskManager, RiskPatch
+from backend.plan_engine import TradePlanEngine
 
 
 class TradingService:
-    def __init__(self, settings: Settings, *, intel_context: Callable[[], dict] | None = None):
+    def __init__(
+        self,
+        settings: Settings,
+        *,
+        intel_context: Callable[[], dict] | None = None,
+        store: IntegrationStore | None = None,
+    ):
         self.settings = settings
         self.intel_context = intel_context
-        self.exchange = PaperExchangeAdapter() if settings.okx_execution_mode == "paper" else OkxRestClient(settings)
+        self.store = store if store is not None else IntegrationStore(settings)
+        self._okx_client_factory = OkxRestClient.from_credentials
+        self.exchange = self._initial_exchange()
         self.risk = RiskManager(settings)
-        self.strategies = {"fixed": FixedGridStrategy(), "adaptive": AdaptiveGridStrategy()}
-        self.marks: deque[Decimal] = deque(maxlen=21)
+        self.marks: dict[str, Decimal] = {}
+        self.account: Account | None = None
         self.lock = asyncio.Lock()
         self.revision = 0
         self.cancel_pending = False
-        self.last_snapshot: tuple | None = None
+        self.active = []
+        self.trades = []
+        self.generation = 0
+        self.raw = {}
+        self.last_prices = {}
+        self.quote_times = {}
+        self.last_error = ""
+        self.runtime = None
+        self.engine = TradePlanEngine(self)
+        self.alert = lambda message: self.runtime.alert(message) if self.runtime else None
+
+    def _paper(self, mode):
+        return PaperExchangeAdapter(shadow=mode == "shadow", path=self.store.data_dir / f"{mode}.json")
+
+    def _initial_exchange(self):
+        mode = self.store.state.active_mode or self.settings.okx_execution_mode
+        if mode in ("paper", "shadow"):
+            return self._paper(mode)
+        if mode == "okx":
+            return OkxRestClient(self.settings)
+        live = mode == "okx_live"
+        creds = self.store.effective_okx_credentials("live" if live else "demo")
+        if not creds.configured or (live and self.settings.okx_live_ui_locked):
+            raise RuntimeError("已保存的 OKX 通道不可用，请检查密钥与通道权限")
+        return self._okx_client_factory(creds.api_key, creds.api_secret, creds.passphrase,
+                                        simulated=not live, allow_live=live)
 
     @property
     def mode(self) -> str:
         if isinstance(self.exchange, PaperExchangeAdapter):
-            return "paper"
-        return "okx_demo" if self.settings.okx_simulated else "okx_live"
+            return "shadow" if self.exchange.shadow else "paper"
+        return "okx_demo" if getattr(self.exchange, "simulated", self.settings.okx_simulated) else "okx_live"
 
     def changed(self) -> None:
         self.revision += 1
 
     @property
     def trading_blocked(self) -> bool:
-        return self.cancel_pending or self.risk.kill_switch or self.risk.daily_halt
+        return (self.cancel_pending or self.risk.kill_switch or self.risk.daily_halt or self.risk.profit_halt or self.risk.weekly_halt
+                or self.engine.control != "RUNNING" or self.risk.loss_streak >= 3)
 
     def ensure_can_trade(self) -> None:
-        if self.cancel_pending:
-            raise TradingError("请先等待紧急撤单完成")
+        if self.cancel_pending or self.engine.control != "RUNNING":
+            raise TradingError("已停止新开仓")
         self.risk.ensure_running()
 
-    async def ai_risk_gate(self) -> dict:
-        if not self.settings.ai_risk_gate_enabled:
-            return {"enabled": False}
-        try:
-            if self.settings.ai_context_url:
+    async def context(self):
+        if not self.settings.ai_context_url:
+            raw = self.intel_context() if self.intel_context else {}
+        else:
+            try:
                 async with asyncio.timeout(self.settings.ai_risk_gate_timeout_seconds), httpx.AsyncClient() as http:
                     response = await http.get(self.settings.ai_context_url)
                     response.raise_for_status()
-                    context = response.json()
-            else:
-                context = self.intel_context() if self.intel_context is not None else None
+                    raw = response.json()
+            except (TimeoutError, httpx.HTTPError, httpx.InvalidURL, OSError, ValueError):
+                raw = {}
+        if self.runtime and self.runtime.holdings:
+            return {**raw, "technical": {**self.runtime.holdings, **raw.get("technical", {})}}
+        return raw
+
+    @property
+    def live_feed(self):
+        return self.mode in ("okx_demo", "okx_live") or (self.mode == "shadow" and self.runtime and
+                (self.settings.ai_context_url or self.intel_context == self.runtime.intel.ai_context))
+
+    async def depth(self, symbol, contracts=None, direction=None):
+        from intel.orderflow import orderflow
+        headers = {"x-simulated-trading": "1"} if self.mode == "okx_demo" else {}
+        async with httpx.AsyncClient(headers=headers, timeout=3) as http:
+            return await orderflow(http, symbol, contracts, direction)
+
+    async def ai_risk_gate(self) -> dict:
+        if not self.store.effective_ai_risk_gate_enabled():
+            return {"enabled": False}
+        try:
+            context = await self.context()
             gate = context.get("risk_gate") if isinstance(context, dict) else None
             if isinstance(gate, dict) and isinstance(gate.get("allow_new_entries"), bool):
                 raw_reasons = gate.get("halt_reasons")
@@ -82,358 +136,165 @@ class TradingService:
             reason = "、".join(gate["halt_reasons"]) or "市场风控暂停新开仓"
             raise TradingError(f"情报风控拦截新开仓：{reason}", 409)
 
-    async def account_view(self) -> dict:
+    async def reconcile(self):
         account = await self.exchange.account()
+        self.engine.decorate(account)
+        self.account = account
+        self.risk.observe(account)
+        self.marks.update({s: p.mark_price for s, p in account.positions.items()})
+        self.changed()
+        return account
+
+    async def account_view(self):
+        account = self.account or await self.reconcile()
+        net_open = sum((p.unrealized_pnl_usdt - p.costs - p.base_size * p.mark_price * p.taker_fee
+                        for p in account.positions.values()), Decimal(0))
         return {
-            "mode": self.mode, "okx_credentials_configured": self.settings.okx_credentials_configured,
-            "instrument": INSTRUMENT, "cash_usdt": str(account.cash), "net_equity_usdt": str(account.equity),
-            "mark_price": str(account.mark), "positions": [
-                {"instrument": INSTRUMENT, "size": str(account.position), "notional_usdt": str(account.position * account.mark)}
-            ] if account.position else [],
+            "okx_credentials_configured": any(self.store.effective_okx_credentials(k).configured for k in ("demo", "live")),
+            "risk": self.risk.view(), "control": self.engine.control, "warning": self.last_error, "net_open_usdt": str(net_open),
+            "feed": "paper" if self.mode == "paper" else "rest" if self.runtime and self.runtime.fallback else "ws" if self.quote_times else "connecting",
+            "auto": bool(self.runtime and self.runtime.auto), "voting": self.store.state.voting,
+            "wake": self.engine.state.get("wake", {}), "regime": self.raw.get("global_regime"),
+            "mode": self.mode, "cash_usdt": str(account.cash), "net_equity_usdt": str(account.equity),
+            "ai_configured": self.store.is_ai_configured(), "ai_provider": self.store.state.ai.provider,
+            "ai_execution_mode": self.store.state.ai.execution_mode,
+            "positions": TypeAdapter(list[Position]).dump_python(list(account.positions.values()), mode="json"),
         }
 
-    async def observe(self, account: Account) -> bool:
-        previous = self.risk.daily_halt
-        self.risk.observe(account)
-        if self.risk.daily_halt and not previous:
-            await self.halt_and_cancel()
-            return True
-        return False
-
-    async def portfolio(self) -> tuple[Account, list[Order]]:
-        orders = await self.exchange.open_orders()
-        account = await self.exchange.account()
-        if await self.observe(account):
-            orders = []
-        return account, orders
-
-    async def place(self, request: OrderRequest) -> Order:
-        self.ensure_can_trade()
-        if request.side == "buy":
-            await self.ensure_ai_entries_allowed()
-            self.ensure_can_trade()
-        account, orders = await self.portfolio()
-        self.ensure_can_trade()
-        rules = await self.exchange.rules()
-        self.risk.check(request, account, orders)
-        if request.size < rules.minimum_size or request.size % rules.lot:
-            raise TradingError("数量不符合交易规格", 422)
-        if request.price is not None and request.price % rules.tick:
-            raise TradingError("限价不符合价格步长", 422)
+    async def test_okx_connection(self, target: OkxTarget):
+        creds = self.store.effective_okx_credentials(target)
+        if not creds.configured:
+            raise TradingError("请先填写 OKX API 凭证", 400)
+        client = self._okx_client_factory(creds.api_key, creds.api_secret, creds.passphrase,
+                                          simulated=target == "demo", allow_live=target == "live")
+        start = time.monotonic()
         try:
-            order = await self.exchange.place(request, account.mark)
-            if isinstance(self.exchange, PaperExchangeAdapter) and order.state == "filled":
-                await self.observe(await self.exchange.account())
-            return order
+            await client.check_account_mode()
+            account = await client.account()
+            result = dict(ok=True, cash_usdt=str(account.cash), detail="连接成功")
+        except TradingError as error:
+            result = dict(ok=False, cash_usdt=None, detail=str(error))
         finally:
-            self.changed()
+            await client.close()
+        return dict(**result, target=target, latency_ms=max(1, int((time.monotonic() - start) * 1000)))
 
-    async def cancel(self, order_id: str) -> None:
-        try:
-            await self.exchange.cancel(order_id)
-        finally:
-            self.changed()
+    async def switch_mode(self, mode: TradingMode, *, confirm_phrase="", acknowledge_live_risk=False):
+        if mode == self.mode:
+            return {"mode": self.mode}
+        live = mode == "okx_live"
+        if live:
+            if self.settings.okx_live_ui_locked:
+                raise TradingError("管理员已锁定 Web 端实盘切换", 403)
+            if not acknowledge_live_risk or confirm_phrase.strip() != "ENABLE LIVE":
+                raise TradingError("切换至 OKX 实盘必须勾选风险确认并输入 ENABLE LIVE", 400)
+        if self.active or self.engine.control == "STOP_CLOSING":
+            raise TradingError("请等待剧本结束或全平完成")
+        if self.cancel_pending or await self.exchange.positions() or await self.exchange.open_orders() or await self.exchange.algos(all_types=True):
+            raise TradingError("请先结束所有计划、平仓并撤单后再切换交易通道")
+        if mode in ("paper", "shadow"):
+            new_exchange = self._paper(mode)
+        else:
+            creds = self.store.effective_okx_credentials("live" if live else "demo")
+            if not creds.configured:
+                raise TradingError("请先配置完整的 OKX API 凭证", 400)
+            new_exchange = self._okx_client_factory(creds.api_key, creds.api_secret, creds.passphrase,
+                                                     simulated=not live, allow_live=live)
+        await self.exchange.close()
+        self.generation += 1
+        self.exchange = new_exchange
+        self.marks.clear()
+        self.account = None
+        self.risk = RiskManager(self.settings)
+        self.store.set_active_mode(mode)
+        self.engine = TradePlanEngine(self)
+        self.raw = {}
+        self.last_prices.clear()
+        self.quote_times.clear()
+        if self.runtime:
+            self.runtime.pending.clear()
+            self.runtime.holdings.clear()
+            self.runtime.scan_requested.set()
+        self.last_error = ""
+        self.changed()
+        return {"mode": self.mode}
 
-    async def halt_and_cancel(self, *, manual: bool = False) -> int:
+    async def update_paper_mark(self, instrument, mark):
+        if self.mode != "paper":
+            raise TradingError("仅 Paper 支持手动标记价")
+        self.marks[instrument] = mark
+        await self.exchange.update_mark(instrument, mark)
+        self.engine.journal.reversal(instrument, mark)
+        await self.cycle()
+        return await self.account_view()
+
+    async def halt_and_cancel(self, *, manual=False):
         if manual:
             self.risk.kill_switch = True
-        for strategy in self.strategies.values():
-            strategy.running = False
         self.cancel_pending = True
-        self.changed()
+        self.generation += 1
+        if self.engine.control == "RUNNING":
+            self.engine.state["control"] = "PAUSED"
+        self.engine.save()
         count = await self.exchange.cancel_all()
-        pending = [rung for strategy in self.strategies.values() for rung in strategy.rungs
-                   if rung.client_order_id is not None]
-        if pending:
-            active = {order.id: order for order in await self.exchange.open_orders()}
-            for rung in pending:
-                order = await self._tracked_order(rung, active)
-                if order is not None and order.state == "open":
-                    await self.cancel(order.id)
-                    count += 1
-                rung.client_order_id = None
         self.cancel_pending = False
-        for strategy in self.strategies.values():
-            strategy.rungs.clear()
-            strategy.message = None
-            strategy.active_spacing = None
+        self.engine.save()
         return count
 
-    async def patch_risk(self, patch: RiskPatch) -> dict:
-        if patch.kill_switch is False and self.cancel_pending:
-            raise TradingError("请先确认紧急撤单完成")
-        self.risk.update_limits(patch)
-        self.changed()
+    async def patch_risk(self, patch: RiskPatch):
         if patch.kill_switch is True:
             await self.halt_and_cancel(manual=True)
         if patch.kill_switch is False:
+            if self.cancel_pending or self.engine.control in ("STOPPED", "STOP_CLOSING"):
+                raise TradingError("请先等待紧急撤单完成")
+            if self.risk.kill_switch and self.engine.control == "PAUSED":
+                self.engine.resume()
             self.risk.kill_switch = False
-        try:
-            account, orders = await self.portfolio()
-            await self.trim_risk(account, orders)
-        except TradingError as error:
-            raise TradingError("风控限额已更新，但收缩现有挂单失败，请核对挂单或重试", error.status) from None
+        self.risk.update_limits(patch)
+        self.generation += 1
+        self.engine.save()
         return self.risk.view()
 
-    async def trim_risk(self, account: Account, orders: list[Order]) -> bool:
-        total = exposure(account, orders)
-        changed = False
-        for order in orders:
-            if order.state != "open":
-                continue
-            remaining = remaining_notional(order, account.mark)
-            overexposed_buy = order.side == "buy" and total > self.risk.limits.max_total_exposure_usdt
-            if remaining > self.risk.limits.max_order_notional_usdt or overexposed_buy:
-                await self.cancel(order.id)
-                changed = True
-                if order.side == "buy":
-                    total -= remaining
-        return changed
-
-    async def update_paper_mark(self, mark: Decimal) -> dict:
-        if not isinstance(self.exchange, PaperExchangeAdapter):
-            raise TradingError("仅 Paper 模式支持手动标记价")
-        self.exchange.mark = mark
-        self.changed()
-        await self.cycle(match_paper=True)
-        return await self.account_view()
-
-    def patch_strategy(self, strategy_id: str, patch: GridPatch) -> dict:
-        strategy = self.strategies[strategy_id]
-        if strategy.running or strategy.rungs:
-            raise TradingError("请先停止策略并等待撤单完成")
-        strategy.params = strategy.params.model_copy(update=patch.model_dump(exclude_none=True))
-        self.changed()
-        return strategy.view()
-
-    async def start(self, strategy_id: str) -> dict:
-        strategy = self.strategies[strategy_id]
-        self.ensure_can_trade()
-        if strategy.running:
-            return strategy.view()
-        if strategy.rungs:
-            raise TradingError("请先等待撤单完成")
-        await self.ensure_ai_entries_allowed()
-        self.ensure_can_trade()
-        account, orders = await self.portfolio()
-        self.ensure_can_trade()
-        rules = await self.exchange.rules()
-        size = strategy.params.order_size
-        if size < rules.minimum_size or size % rules.lot:
-            raise TradingError("每格数量不符合交易规格", 422)
-        self.record_mark(account.mark)
-        strategy.reset_grid(account.mark, strategy.spacing(list(self.marks)), rules.tick)
-        strategy.running = True
-        self.changed()
-        try:
-            await self.step(strategy, account, orders)
-        except TradingError as error:
-            await self._stop_after_failure(strategy, error)
-            raise
-        return strategy.view()
-
-    async def _stop_after_failure(self, strategy: FixedGridStrategy, error: TradingError) -> None:
-        try:
-            await self.stop(strategy.id)
-        except TradingError as cleanup_error:
-            strategy.message = f"{error}；撤单待确认：{cleanup_error}"
-        else:
-            strategy.message = str(error)
-        self.changed()
-
-    async def stop(self, strategy_id: str) -> dict:
-        strategy = self.strategies[strategy_id]
-        strategy.running = False
-        self.changed()
-        try:
-            if strategy.view()["active_orders"]:
-                active = {order.id: order for order in await self.exchange.open_orders()}
-                failure = None
-                for rung in strategy.rungs:
-                    try:
-                        await self._reconcile_rung(rung, active)
-                        if rung.order_id is not None:
-                            await self.cancel(rung.order_id)
-                            active.pop(rung.order_id, None)
-                            rung.order_id = None
-                    except TradingError as error:
-                        failure = error
-                if failure:
-                    raise failure
-        except TradingError as error:
-            strategy.message = str(error)
-            raise
-        strategy.rungs.clear()
-        strategy.active_spacing = None
-        strategy.message = None
-        return strategy.view()
-
-    def record_mark(self, mark: Decimal) -> None:
-        if not self.marks or self.marks[-1] != mark:
-            self.marks.append(mark)
-
-    async def _tracked_order(self, rung: Rung, active: dict[str, Order]) -> Order | None:
-        if rung.order_id is not None:
-            order = active.get(rung.order_id)
-            return order if order is not None else await self.exchange.order(rung.order_id)
-        if rung.client_order_id is not None:
-            for order in active.values():
-                if order.client_order_id == rung.client_order_id:
-                    return order
-            try:
-                return await self.exchange.order(client_order_id=rung.client_order_id)
-            except TradingError as error:
-                if error.status != 404:
-                    raise
-        return None
-
-    def _settle_rung_order(self, rung: Rung, order: Order) -> None:
-        rung.order_id = rung.client_order_id = None
-        if order.side == "buy":
-            rung.inventory += order.filled_size + order.base_fee
-        else:
-            rung.inventory = max(ZERO, rung.inventory - order.filled_size + order.base_fee)
-        self.changed()
-
-    async def _reconcile_rung(self, rung: Rung, active: dict[str, Order]) -> bool:
-        if rung.order_id is None and rung.client_order_id is None:
-            return False
-        order = await self._tracked_order(rung, active)
-        if order is None:
-            rung.client_order_id = None
+    async def quote(self, symbol, price):
+        self.marks[symbol] = price
+        self.quote_times[symbol] = time.monotonic()
+        if self.engine.control == "STOP_CLOSING" or not self.account:
+            return
+        self.engine.journal.reversal(symbol, price)
+        pos = self.account.positions.get(symbol)
+        if isinstance(self.exchange, PaperExchangeAdapter):
+            await self.exchange.update_mark(symbol, price)
+            if pos:
+                await self.reconcile()
+        elif pos:
+            before = pos.unrealized_pnl_usdt
+            pos.mark(price)
+            self.account.equity += pos.unrealized_pnl_usdt - before
+            self.risk.observe(self.account)
+        if pos:
             self.changed()
-            return True
-        if order.state == "open":
-            active[order.id] = order
-            if rung.client_order_id is not None:
-                rung.order_id = order.id
-                rung.client_order_id = None
-                self.changed()
-            return False
-        active.pop(order.id, None)
-        self._settle_rung_order(rung, order)
-        return True
+        if self.active:
+            await self.engine.tick(self.raw, symbol=symbol)
 
-    async def reconcile(self, strategy: FixedGridStrategy, active: dict[str, Order]) -> bool:
-        settled = False
-        for rung in strategy.rungs:
-            if await self._reconcile_rung(rung, active):
-                settled = True
-        return settled
-
-    async def step(self, strategy: FixedGridStrategy, account: Account, orders: list[Order]) -> tuple[Account, list[Order]]:
-        rules = await self.exchange.rules()
-        active = {order.id: order for order in orders}
-        if await self.reconcile(strategy, active):
-            account, orders = await self.portfolio()
-            active = {order.id: order for order in orders}
-        if self.trading_blocked or not strategy.running:
-            return account, list(active.values())
-        spacing = strategy.spacing(list(self.marks))
-        if strategy.should_recenter(account.mark, spacing) and all(
-            rung.inventory < rules.minimum_size and rung.client_order_id is None and
-            (rung.order_id is None or (rung.order_id in active and active[rung.order_id].filled_size == 0))
-            for rung in strategy.rungs
-        ):
-            for rung in strategy.rungs:
-                if rung.order_id is not None:
-                    await self.cancel(rung.order_id)
-                    active.pop(rung.order_id, None)
-            if await self.reconcile(strategy, active):
-                account, orders = await self.portfolio()
-                active = {order.id: order for order in orders}
-                if self.trading_blocked or not strategy.running:
-                    return account, orders
-            if all(rung.inventory < rules.minimum_size and rung.order_id is None and rung.client_order_id is None
-                   for rung in strategy.rungs):
-                strategy.reset_grid(account.mark, spacing, rules.tick)
-                self.changed()
-        message = None
-        for rung in strategy.rungs:
-            if rung.order_id is not None or rung.client_order_id is not None:
-                continue
-            sell_size = round_down(rung.inventory, rules.lot)
-            selling = sell_size >= rules.minimum_size
-            price = rung.sell if selling else rung.buy
-            if price <= 0 or (not selling and price >= account.mark):
-                continue
-            request = OrderRequest(
-                side="sell" if selling else "buy", size=sell_size if selling else strategy.params.order_size,
-                price=price,
-            )
-            try:
-                self.risk.check(request, account, list(active.values()))
-            except RiskViolation as error:
-                message = str(error)
-                continue
-            cl_ord_id = uuid.uuid4().hex
-            rung.client_order_id = cl_ord_id
-            self.changed()
-            order = await self.exchange.place(
-                request, account.mark, maker_only=not selling or price > account.mark, client_order_id=cl_ord_id,
-            )
-            if order.state == "open":
-                rung.order_id = order.id
-                rung.client_order_id = None
-                active[order.id] = order
-                self.changed()
-            else:
-                self._settle_rung_order(rung, order)
-                account, orders = await self.portfolio()
-                active = {order.id: order for order in orders}
-                if self.trading_blocked or not strategy.running:
-                    return account, orders
-        if message != strategy.message:
-            strategy.message = message
-            self.changed()
-        return account, list(active.values())
-
-    async def cycle(self, *, match_paper: bool = False) -> None:
+    async def cycle(self):
+        if self.engine.control == "STOP_CLOSING":
+            await self.engine.drain()
+            return
         if self.cancel_pending:
-            try:
-                await self.halt_and_cancel()
-            except TradingError as error:
-                logging.getLogger("uvicorn.error").warning("Emergency cancellation: %s", error)
-        for strategy in self.strategies.values():
-            if not strategy.running and strategy.rungs:
-                try:
-                    await self.stop(strategy.id)
-                except TradingError:
-                    pass
-        account, orders = await self.portfolio()
-        if not self.trading_blocked:
-            if await self.trim_risk(account, orders):
-                account, orders = await self.portfolio()
-            if match_paper and not self.trading_blocked:
-                await self.exchange.update_mark(account.mark)
-                account, orders = await self.portfolio()
-        self.record_mark(account.mark)
-        for strategy in self.strategies.values():
-            if self.trading_blocked:
-                break
-            if strategy.running:
-                try:
-                    account, orders = await self.step(strategy, account, orders)
-                except TradingError as error:
-                    await self._stop_after_failure(strategy, error)
-                    account, orders = await self.portfolio()
-        snapshot = (
-            account, tuple((order.id, order.filled_size) for order in orders),
-            self.risk.day, self.risk.daily_pnl, self.risk.daily_halt, self.cancel_pending,
-        )
-        if snapshot != self.last_snapshot:
-            self.last_snapshot = snapshot
-            self.changed()
-
-    async def run(self) -> None:
-        while True:
-            await asyncio.sleep(2)
-            try:
-                async with self.lock:
-                    await self.cycle()
-            except asyncio.CancelledError:
-                raise
-            except TradingError as error:
-                logging.getLogger("uvicorn.error").warning("Trading cycle: %s", error)
-            except Exception:
-                logging.getLogger("uvicorn.error").exception("Unexpected error in trading cycle")
+            await self.halt_and_cancel()
+        if not self.settings.ai_context_url or not self.raw:
+            self.raw = await self.context()
+        if self.mode == "paper":
+            for s, f in self.raw.get("technical", {}).items():
+                if f.get("price"):
+                    self.exchange.marks.setdefault(s, Decimal(f["price"]))
+            self.marks.update(self.exchange.marks)
+        if isinstance(self.exchange, PaperExchangeAdapter):
+            for s in self.exchange.book:
+                f = self.raw.get("technical", {}).get(s, {})
+                if f.get("funding_interval_hours") and f.get("funding_rate_pct") is not None:
+                    period = int(Decimal(str(f["funding_interval_hours"])) * 3600)
+                    ts = int(time.time()) // period * period
+                    self.exchange.settled.setdefault(s, ts)
+                    self.exchange.fund(s, Decimal(str(f["funding_rate_pct"])) / 100, ts)
+        await self.reconcile()
+        await self.engine.tick(self.raw, full=True)

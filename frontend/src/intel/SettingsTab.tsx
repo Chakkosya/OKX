@@ -25,8 +25,8 @@ const toggleKeys = Object.keys(toggles) as (keyof typeof toggles)[]
 
 type NumberKey = { [Key in keyof IntelConfig]: IntelConfig[Key] extends number ? Key : never }[keyof IntelConfig]
 const sliders: { key: NumberKey; label: string; min: number; max: number; step: number; unit?: string; percent?: boolean }[] = [
-  { key: 'universe_size', label: '主流币池大小', min: 15, max: 20, step: 1, unit: ' 个' },
-  { key: 'max_candidates', label: '最多入选数量', min: 1, max: 2, step: 1, unit: ' 个' },
+  { key: 'universe_size', label: '重点观察池大小', min: 15, max: 50, step: 1, unit: ' 个' },
+  { key: 'max_candidates', label: '最多入选数量', min: 1, max: 10, step: 1, unit: ' 个' },
   { key: 'min_confidence_threshold', label: '最低信号置信度', min: 0, max: 1, step: .01, percent: true },
   { key: 'correlation_dedup_threshold', label: '相关性去重阈值', min: 0, max: 1, step: .01 },
   { key: 'stablecoin_depeg_threshold_pct', label: '稳定币脱锚阈值', min: .05, max: 2, step: .05, unit: '%' },

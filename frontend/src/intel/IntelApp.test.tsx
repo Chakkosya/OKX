@@ -51,7 +51,7 @@ function dashboard(): DashboardPayload {
 }
 
 const settings: IntelConfig = {
-  preset: 'balanced', universe_size: 18, min_listing_days: 180, min_avg_daily_volume_musd: 20, max_candidates: 2,
+  preset: 'balanced', universe_size: 40, min_listing_days: 180, min_avg_daily_volume_musd: 20, max_candidates: 2,
   min_confidence_threshold: .62, correlation_dedup_threshold: .8, stablecoin_depeg_threshold_pct: .5,
   macro_blackout_before_hours: 2, macro_blackout_after_hours: 1, data_freshness_max_age_seconds: 5400,
   stablecoin_poll_minutes: 10, news_poll_minutes: 15, full_scan_minutes: 60, remote_macro_calendar_url: '', custom_macro_events: [],
@@ -178,7 +178,7 @@ describe('IntelApp', () => {
 
   it('applies a preset, previews the live context and sends a test notification', async () => {
     const fetch = mockApi(dashboard(), {
-      [`POST ${intel}/config/preset/conservative`]: () => json({ ...settings, preset: 'conservative', universe_size: 15 }),
+      [`POST ${intel}/config/preset/conservative`]: () => json({ ...settings, preset: 'conservative', universe_size: 30 }),
       [`POST ${intel}/notify/test`]: () => json({ ok: true, results: [{ channel: 'telegram', ok: true, detail: '测试已送达' }] }),
     })
     render(<IntelApp />)
@@ -186,7 +186,7 @@ describe('IntelApp', () => {
     const preset = await screen.findByRole('button', { name: '极度保守' })
     fireEvent.click(preset)
     await waitFor(() => expect(preset).toHaveAttribute('aria-pressed', 'true'))
-    expect(screen.getByRole('slider', { name: '主流币池大小' })).toHaveValue('15')
+    expect(screen.getByRole('slider', { name: '重点观察池大小' })).toHaveValue('30')
     const preview = screen.getByLabelText('实时 JSON 预览') as HTMLTextAreaElement
     expect(JSON.parse(preview.value).risk_gate.suggested_exposure_multiplier).toBe(.5)
     expect(fetch).toHaveBeenCalledWith('/api/v1/ai-context', expect.objectContaining({ credentials: 'omit' }))

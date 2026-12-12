@@ -27,30 +27,25 @@ def test_modal_spec_and_independent_static_app(intel_service, tmp_path):
     assert client.get("/api/orders").status_code == 404
 
 
-def test_local_red_light_blocks_buy_and_grid_with_sell_cancel_and_emergency_available(settings, intel_service):
+def test_local_red_light_blocks_entries_and_allows_emergency(settings, intel_service):
     application = create_app(settings.model_copy(update={"ai_risk_gate_enabled": True}))
     application.state.intel_service = intel_service
     auth = {"Authorization": f"Bearer {settings.app_access_token.get_secret_value()}"}
-    order = {"side": "buy", "size": "0.01"}
     with TestClient(application) as client:
         assert client.get("/api/v1/ai-context").status_code == 200
         assert client.get("/api/risk").status_code == 401
         assert client.get("/api/risk", headers=auth).json()["ai_risk_gate"]["allow_new_entries"] is False
         snapshot = {"scanned_at": intel_service.clock(), "market_timestamp": intel_service.clock(),
                     "core_market_failed": False, "regime": {"light": "GREEN"},
-                    "candidates": [{"calibrated_confidence": .9}]}
+                    "candidates": [{"symbol": "ETH-USDT-SWAP", "calibrated_confidence": .9}]}
         intel_service.store.write("latest_snapshot", snapshot)
-        assert client.post("/api/orders", json=order, headers=auth).status_code == 201
-        resting = client.post("/api/orders", json={**order, "price": "98000"}, headers=auth).json()
+        assert client.get("/api/risk", headers=auth).json()["ai_risk_gate"]["allow_new_entries"]
         snapshot["regime"]["light"] = "RED"
         intel_service.store.write("latest_snapshot", snapshot)
-        response = client.post("/api/orders", json=order, headers=auth)
-        assert response.status_code == 409
-        assert "红灯" in response.json()["detail"]
-        assert client.post("/api/strategies/fixed/start", headers=auth).status_code == 409
-        assert client.delete(f"/api/orders/{resting['id']}", headers=auth).status_code == 204
-        assert client.post("/api/orders", json={**order, "side": "sell"}, headers=auth).status_code == 201
-        assert client.post("/api/risk/emergency-stop", headers=auth).json()["kill_switch"] is True
+        gate = client.get("/api/risk", headers=auth).json()["ai_risk_gate"]
+        assert not gate["allow_new_entries"] and "红灯" in gate["halt_reasons"][0]
+        assert client.post("/api/orders", json={"side":"buy", "size":1}, headers=auth).status_code == 405
+        assert client.post("/api/control/stop-and-close", headers=auth).json()["control"] == "STOPPED"
 
 
 def test_remote_context_takes_precedence_and_unavailability_gates(settings, monkeypatch):

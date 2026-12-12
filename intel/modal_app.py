@@ -1,4 +1,5 @@
 from pathlib import Path
+from time import perf_counter
 
 from intel.api import create_intel_app
 from intel.backtest_engine import evaluate_window
@@ -30,7 +31,7 @@ if modal is not None:
     volume = modal.Volume.from_name(spec["volume_name"], create_if_missing=True)
     image = modal.Image.debian_slim(python_version=spec["python_version"]).pip_install(
         "fastapi>=0.115,<1", "httpx>=0.28,<1", "pydantic>=2.8,<3", "pydantic-settings>=2.8,<3", "uvicorn>=0.34,<1",
-    ).add_local_python_source("intel")
+    ).add_local_python_source("intel", "backend")
     dist = Path(__file__).resolve().parents[1] / "frontend" / "dist"
     if (dist / "intel.html").is_file():
         image = image.add_local_dir(dist, remote_path="/root/frontend/dist")
@@ -39,6 +40,21 @@ if modal is not None:
     @app.function(**scale)
     def run_backtest_window(window: dict) -> dict:
         return evaluate_window(window)
+
+    @app.function(**scale, cpu=1, memory=1024, timeout=40)
+    def simulate_trade_plan_batch(job: dict) -> dict:
+        from backend.plan_simulator import simulate
+        started = perf_counter()
+        result = simulate(job, paths=1000 if "shard" in job else 4000)
+        return dict(result, engine="modal", cpu_seconds=perf_counter() - started)
+
+    @app.function(**scale, cpu=1, memory=1024, timeout=40, volumes={spec["volume_path"]: volume})
+    def replay_trade_plan_history(job: dict) -> dict:
+        from backend.plan_simulator import replay
+        started = perf_counter()
+        history = IntelStore(spec["volume_path"], reload=volume.reload).read("market_history", {})
+        result = replay(job, history)
+        return dict(result, engine="modal", cpu_seconds=perf_counter() - started)
 
     @app.cls(**scale, max_containers=1, volumes={spec["volume_path"]: volume}, timeout=900)
     @modal.concurrent(max_inputs=16)

@@ -65,8 +65,31 @@ jobs:
       - uses: docker/build-push-action@v6
         with:
           context: .
-          push: ${{ github.event_name != 'pull_request' }}
+          load: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
+      - name: Start image and verify Paper account and web pages
+        env:
+          TAGS: ${{ steps.meta.outputs.tags }}
+        run: |
+          export APP_ACCESS_TOKEN="$(openssl rand -hex 24)"
+          image="${TAGS%%$'\n'*}"
+          docker run -d --name okx-smoke -p 127.0.0.1:18000:8000 \
+            -e APP_ACCESS_TOKEN -e OKX_EXECUTION_MODE=paper "$image"
+          trap 'docker logs okx-smoke; docker stop okx-smoke' EXIT
+          base=http://127.0.0.1:18000
+          curl -fsS --retry 15 --retry-all-errors --retry-delay 1 "$base/api/v1/intel/health"
+          curl -fsS "$base/" | grep -q '/assets/'
+          curl -fsS "$base/intel.html" | grep -q '/assets/'
+          curl -fsS -H "Authorization: Bearer $APP_ACCESS_TOKEN" "$base/api/account" |
+            jq -e '.mode == "paper" and .positions == []'
+      - name: Publish verified image to GHCR
+        if: github.event_name != 'pull_request'
+        env:
+          TAGS: ${{ steps.meta.outputs.tags }}
+        run: |
+          while IFS= read -r tag; do
+            docker push "$tag"
+          done <<< "$TAGS"

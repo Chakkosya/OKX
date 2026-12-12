@@ -12,8 +12,14 @@ from fastapi.staticfiles import StaticFiles
 from backend.api import protected, public, stream
 from backend.auth import Auth
 from backend.config import Settings
+from backend.integrations.agy_login import AgyLoginManager
+from backend.integrations.ai_engine import AiEngine
+from backend.integrations.ai_trader import AiTraderService
+from backend.integrations.store import IntegrationStore
 from backend.okx.models import TradingError
 from backend.trading import TradingService
+from backend.runtime import Runtime
+from intel.config import IntelStore
 from intel.api import intel_error_response, router as intel_router
 from intel.service import IntelService, IntelServiceError
 
@@ -24,21 +30,35 @@ def create_app(settings: Settings | None = None, dist_dir: Path | None = None) -
     @asynccontextmanager
     async def lifespan(application: FastAPI):
         application.state.auth = Auth(settings)
-        service = TradingService(settings, intel_context=application.state.intel_service.ai_context)
+        store = IntegrationStore(settings)
+        agy_login = AgyLoginManager(settings.resolved_data_dir())
+        ai_engine = AiEngine()
+        service = TradingService(
+            settings,
+            intel_context=application.state.intel_service.ai_context,
+            store=store,
+        )
+        ai_trader = AiTraderService(service, store, ai_engine)
+        application.state.integrations = store
+        application.state.agy_login = agy_login
+        application.state.ai_engine = ai_engine
         application.state.trading = service
+        application.state.ai_trader = ai_trader
+        service.runtime = Runtime(service, application.state.intel_service, ai_trader)
         if service.mode == "paper":
             await service.cycle()
-        task = asyncio.create_task(service.run())
+        task = asyncio.create_task(service.runtime.run())
         try:
             yield
         finally:
             task.cancel()
             with suppress(asyncio.CancelledError):
                 await task
+            await agy_login.close()
             await service.exchange.close()
 
     application = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
-    application.state.intel_service = IntelService()
+    application.state.intel_service = IntelService(IntelStore(settings.resolved_data_dir()))
     application.add_exception_handler(IntelServiceError, intel_error_response)
     if settings.app_cors_origins:
         application.add_middleware(

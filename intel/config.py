@@ -77,10 +77,10 @@ class Notifications(BaseModel):
 
 class IntelConfig(BaseModel):
     preset: Preset | Literal["custom"] = "balanced"
-    universe_size: int = Field(18, ge=15, le=20)
+    universe_size: int = Field(40, ge=15, le=50)
     min_listing_days: int = Field(180, ge=0)
     min_avg_daily_volume_musd: float = Field(20.0, ge=0, allow_inf_nan=False)
-    max_candidates: int = Field(2, ge=1, le=2)
+    max_candidates: int = Field(8, ge=1, le=10)
     min_confidence_threshold: float = Field(0.62, ge=0, le=1)
     correlation_dedup_threshold: float = Field(0.80, ge=0, le=1)
     stablecoin_depeg_threshold_pct: float = Field(0.5, gt=0, le=100)
@@ -110,11 +110,11 @@ class IntelConfig(BaseModel):
 
 
 PRESET_FIELDS = {
-    "conservative": dict(universe_size=15, max_candidates=1, min_confidence_threshold=0.72,
+    "conservative": dict(universe_size=30, max_candidates=1, min_confidence_threshold=0.72,
                          correlation_dedup_threshold=0.70, stablecoin_depeg_threshold_pct=0.4,
                          macro_blackout_before_hours=3, macro_blackout_after_hours=2),
     "balanced": {},
-    "active": dict(universe_size=20, max_candidates=2, min_confidence_threshold=0.57,
+    "active": dict(universe_size=50, max_candidates=10, min_confidence_threshold=0.57,
                    correlation_dedup_threshold=0.85, stablecoin_depeg_threshold_pct=0.6,
                    macro_blackout_before_hours=1, macro_blackout_after_hours=0.5),
 }

@@ -13,6 +13,7 @@ from intel.notifications import send_notifications
 from intel.paper_tracker import record_scan, settle_records, tracker_view
 from intel.risk_guards import apply_risk_gate, check_stablecoins, fetch_macro_events, fetch_news, macro_countdown, stablecoin_status
 from intel.universe import BTC, DAY
+from intel.technical import snapshot as technical_snapshot
 
 COOLDOWN_SECONDS = 30
 
@@ -63,6 +64,9 @@ class IntelService:
         context = {
             "schema_version": "1.0", "timestamp": utc_iso(snapshot["scanned_at"]) if "scanned_at" in snapshot else None,
             "data_freshness_ok": fresh, "data_age_seconds": age, "degraded_sources": sorted(degraded),
+            "scanned_count": snapshot.get("scanned_count", 0),
+            "universe": snapshot.get("universe", []), "technical": snapshot.get("technical", {}),
+            "min_avg_daily_volume_musd": config.min_avg_daily_volume_musd,
             "global_regime": snapshot.get("regime") or btc_regime(Market(), now),
             "macro_countdown": macro_countdown(config, now, remote),
             "black_swan_alerts": {"stablecoin_status": stablecoins, "news_alerts": news},
@@ -72,6 +76,30 @@ class IntelService:
 
     def ai_context(self) -> dict:
         return self._context(self.snapshot(), self.store.config(), self.clock())
+
+    async def holding_features(self, marks):
+        """Refresh positions outside the ranking without adding them to the entry universe."""
+        now = self.clock()
+        market = Market(prices=marks)
+        symbols = sorted({BTC, *marks})
+        async with self._http() as http:
+            pipeline = DataPipeline(http)
+            bars, daily, derivatives = await asyncio.gather(
+                asyncio.gather(*(pipeline.candles(s, "4H", 260, as_of=now) for s in symbols)),
+                asyncio.gather(*(pipeline.candles(s, "1Dutc", 260, as_of=now) for s in marks)),
+                asyncio.gather(*(pipeline.derivatives(s, float("inf")) for s in marks)))
+        market.bars_4h = dict(zip(symbols, bars))
+        now = self.clock()
+        result = {}
+        for s, days, (live, funding, oi) in zip(marks, daily, derivatives):
+            market.funding[s], market.open_interest[s] = funding, oi
+            if live:
+                market.funding_live[s] = live
+            row = extract_factors(market, s, now) or {"symbol": s}
+            if len(days) >= 7:
+                row["avg_daily_volume_musd"] = sum(d.quote_volume for d in days[-7:]) / 7e6
+            result[s] = technical_snapshot(market, row, days)
+        return result
 
     def dashboard(self) -> dict:
         snapshot = self.snapshot()
@@ -260,6 +288,7 @@ class IntelService:
             calendar_url = config.remote_macro_calendar_url
             async with self._http() as http:
                 pipeline = DataPipeline(http)
+                pipeline.previous_oi = previous.get("all_oi", {})
                 market, prices, news, macro, btc_hours = await asyncio.gather(
                     pipeline.collect(config), check_stablecoins(pipeline, config), fetch_news(pipeline, now),
                     fetch_macro_events(pipeline, calendar_url), pipeline.candles(BTC, "1H", 180),
@@ -271,7 +300,11 @@ class IntelService:
                     missing = await asyncio.gather(*(pipeline.funding_history(symbol, as_of) for symbol in pending))
                     market.funding.update(zip(pending, missing))
                     symbols = list(market.funding)
-                    marks = await asyncio.gather(*(pipeline.funding_marks(symbol, as_of) for symbol in symbols))
+                    marks, bars = await asyncio.gather(
+                        asyncio.gather(*(pipeline.funding_marks(symbol, as_of) for symbol in symbols)),
+                        asyncio.gather(*(pipeline.candles(symbol, "15m", 26, as_of=as_of) for symbol in symbols)))
+                    market.intraday = {s: [[int(b.close_ts), b.high, b.low, b.close] for b in series]
+                                       for s, series in zip(symbols, bars)}
                     mark_prices = dict(zip(symbols, marks))
                 regime, factors, model = await asyncio.to_thread(analyze_market, market, as_of)
                 async with self.lock:
@@ -280,7 +313,10 @@ class IntelService:
                     snapshot = self.snapshot()
                     observed_at = self.clock()
                     previous_context = self._context(snapshot, config, observed_at)
+                    snapshot["technical"] = {r["symbol"]: technical_snapshot(market, r, market.daily.get(r["symbol"], []))
+                                             for r in universe}
                     snapshot.update(regime=regime, candidates=candidates, universe=universe,
+                                    scanned_count=market.scanned_count, all_oi=market.all_oi,
                                     model_meta=model.metadata(), market_timestamp=market.market_timestamp,
                                     core_market_failed=market.core_market_failed, degraded_sources=market.degraded_sources,
                                     scanned_at=as_of, remote_calendar_url=calendar_url,
@@ -315,7 +351,8 @@ class IntelService:
         archive_prices = {symbol: price for symbol, price in market.prices.items()
                           if symbol in historical_symbols or symbol in factors or symbol == BTC}
         frame = {
-            "timestamp": as_of, "prices": archive_prices, "universe": market.universe, "factors": factors,
+            "timestamp": as_of, "regime": context["global_regime"]["state"], "prices": archive_prices, "universe": market.universe, "factors": factors,
+            "intraday": market.intraday,
             "halted": external_halt, "exposure_multiplier": 0.5 if context["risk_gate"]["caution_reasons"] else 1.0,
             "selection_config": config.model_dump(include={"max_candidates", "min_confidence_threshold",
                                                           "correlation_dedup_threshold"}),

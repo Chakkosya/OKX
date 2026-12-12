@@ -16,9 +16,10 @@ from conftest import KEY, PASSPHRASE, SECRET, TOKEN
 
 PROTECTED = [
     ("GET", "/api/auth/me"), ("POST", "/api/auth/logout"), ("GET", "/api/account"),
-    ("POST", "/api/account/paper-mark"), ("GET", "/api/orders"), ("POST", "/api/orders"),
-    ("DELETE", "/api/orders/1"), ("GET", "/api/strategies"), ("PATCH", "/api/strategies/fixed"),
-    ("POST", "/api/strategies/fixed/start"), ("POST", "/api/strategies/adaptive/stop"),
+    ("POST", "/api/account/paper-mark"), ("GET", "/api/orders"),
+    ("POST", "/api/control/breakeven"), ("POST", "/api/control/stop-and-close"),
+    ("POST", "/api/control/resume"), ("GET", "/api/ai/plans"), ("POST", "/api/ai/plans/1/cancel"),
+    ("GET", "/api/journal"),
     ("GET", "/api/risk"), ("PATCH", "/api/risk"), ("POST", "/api/risk/emergency-stop"),
     ("POST", "/api/backtest/compare"),
 ]

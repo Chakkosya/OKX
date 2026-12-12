@@ -54,12 +54,16 @@ def number(value) -> float:
 @dataclass
 class Market:
     bars_4h: dict[str, list[Bar]] = field(default_factory=dict)
+    intraday: dict = field(default_factory=dict)
+    daily: dict[str, list[Bar]] = field(default_factory=dict)
     btc_daily: list[Bar] = field(default_factory=list)
     funding: dict[str, list[Observation]] = field(default_factory=dict)
     funding_live: dict[str, Observation] = field(default_factory=dict)
     open_interest: dict[str, list[Observation]] = field(default_factory=dict)
     prices: dict[str, float] = field(default_factory=dict)
     price_timestamps: dict[str, float] = field(default_factory=dict)
+    scanned_count: int = 0
+    all_oi: dict = field(default_factory=dict)
     universe: list[dict] = field(default_factory=list)
     fear_greed: list[Observation] = field(default_factory=list)
     etf: dict = field(default_factory=lambda: empty_etf())
@@ -185,7 +189,7 @@ class DataPipeline:
 
     async def candles(self, symbol: str, interval: str, count: int, *, as_of: float | None = None) -> list[Bar]:
         rows = await self.okx("market/candles", instId=symbol, bar=interval, limit=count)
-        duration = {"4H": FOUR_HOURS, "1Dutc": DAY, "1H": 3600}[interval]
+        duration = {"4H": FOUR_HOURS, "1Dutc": DAY, "1H": 3600, "15m": 900}[interval]
         bars = []
         for row in rows:
             try:
@@ -251,16 +255,20 @@ class DataPipeline:
         )
         if live_cutoff:
             as_of = time()
-        universe, daily = await build_universe(self, instruments, config, as_of)
+        oi_values = {r["instId"]: float(r["oi"]) for r in open_interest if r.get("oi")}
+        universe, daily = await build_universe(self, instruments, config, as_of, tickers=tickers,
+                                                oi=oi_values, previous=getattr(self, "previous_oi", {}))
         symbols = [row["symbol"] for row in universe]
-        bars, derivatives = await asyncio.gather(
+        bars, derivatives, daily_bars = await asyncio.gather(
             asyncio.gather(*(self.candles(symbol, "4H", 260, as_of=None if live_cutoff else as_of)
                              for symbol in symbols)),
             asyncio.gather(*(self.derivatives(symbol, float("inf") if live_cutoff else as_of) for symbol in symbols)),
+            asyncio.gather(*(self.candles(symbol, "1Dutc", 260, as_of=as_of) for symbol in symbols)),
         )
         if live_cutoff:
             as_of = time()
-        market = Market(universe=universe, fear_greed=fear, etf=etf, as_of=as_of)
+        market = Market(universe=universe, all_oi=oi_values, scanned_count=len(instruments), fear_greed=fear, etf=etf, as_of=as_of)
+        market.daily = dict(zip(symbols, daily_bars))
         market.btc_daily = align_closed_series(daily.get(BTC, []), as_of)
         oi_by_symbol = {row.get("instId"): row for row in open_interest}
         for symbol, series, (live, funding, oi) in zip(symbols, bars, derivatives):
@@ -287,7 +295,7 @@ class DataPipeline:
             and len(market.btc_daily) >= 7
             and market.btc_daily[-1].close_ts == int(as_of // DAY) * DAY
         )
-        if market.core_market_failed or any(not series for series in bars) or len(universe) < config.universe_size:
+        if market.core_market_failed or not all(bars) or not all(daily.values()) or not all(daily_bars):
             market.degraded_sources.append("okx_market")
         if any(not market.funding[symbol] or not market.open_interest[symbol] for symbol in symbols):
             market.degraded_sources.append("okx_derivatives")
