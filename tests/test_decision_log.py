@@ -12,7 +12,7 @@ import httpx
 import pytest
 
 from backend.integrations.store import IntegrationStore
-from backend.plan_simulator import batch, remote_map
+from backend.plan_simulator import batch, remote_map, simulate, replay
 from plan_cases import SOL
 from test_integrations_and_ai import configure
 from test_plan_engine import quote
@@ -150,9 +150,17 @@ def test_browser_modal_login_and_remote_credentials(trader, settings, monkeypatc
     def credentials(token_id,token_secret):
         assert token_secret == secret
         return client
+    runs = []
     def named(app,name,**kwargs):
         assert kwargs["client"] is client
-        return SimpleNamespace(map=lambda jobs:jobs, hydrate=lambda:None)
+        def run(jobs):
+            runs.append((app, name, len(jobs)))
+            if app == "broken":
+                raise RuntimeError("worker unavailable " + secret)
+            if name == "simulate_trade_plan_batch":
+                return [dict(simulate(job, paths=1000), cpu_seconds=.25) for job in jobs]
+            return [dict(replay(job, {}), cpu_seconds=.5) if isinstance(job, dict) else job for job in jobs]
+        return SimpleNamespace(map=run, hydrate=lambda:None)
     sdk = SimpleNamespace(App=SimpleNamespace(lookup=lambda app, client: None),
         Client=SimpleNamespace(anonymous=SimpleNamespace(aio=connection),
         verify=SimpleNamespace(aio=verify),from_credentials=credentials),Function=SimpleNamespace(from_name=named))
@@ -163,7 +171,7 @@ def test_browser_modal_login_and_remote_credentials(trader, settings, monkeypatc
     monkeypatch.setitem(sys.modules,"modal.token_flow",SimpleNamespace(TokenFlow=lambda c:flow))
     monkeypatch.setattr("backend.integrations.modal_login.importlib.util.find_spec",lambda name:True)
     root = "/api/integrations/modal/"
-    start = trader.post(root+"login").json()
+    start = trader.post(root+"login", json=dict(app="trial")).json()
     assert start["auth_url"] and start["code"] == "CODE"
     done.set()
     limit = monotonic()+3
@@ -172,10 +180,27 @@ def test_browser_modal_login_and_remote_credentials(trader, settings, monkeypatc
     state = trader.get(root+"status")
     assert state.json()["logged_in"] and state.json()["workspace"] == "lab"
     assert secret not in state.text and secret not in manager.store.path.read_text("utf8")
+    assert state.json()["check"]["ok"] and state.json()["check"]["paths"] == 4000
+    assert state.json()["check"]["sample_size"] == 0
+    assert sorted(runs) == [("trial", "replay_trade_plan_history", 1), ("trial", "simulate_trade_plan_batch", 4)]
+    assert manager.meter.view()["reports"] == 0 and manager.meter.view()["seconds"] == 1.5
     assert trader.post(root+"test",json={"app":"demo"}).json()["ok"]
+    assert len(runs) == 4
     assert remote_map("demo","replay_trade_plan_history",[1],IntegrationStore(settings).modal_credentials()) == [1]
     assert not trader.post(root+"disconnect").json()["logged_in"]
-    assert trader.post(root+"token",json={"token_id":"ak-id","token_secret":secret}).json()["logged_in"]
+    login = trader.post(root+"token", json={"token_id":"ak-id", "token_secret":secret, "app":"broken"})
+    assert login.json()["logged_in"]
+    limit = monotonic()+3
+    while monotonic() < limit and trader.get(root+"status").json()["running"]:
+        sleep(.04)
+    state = trader.get(root+"status")
+    assert state.json()["logged_in"] and not state.json()["check"]["ok"]
+    assert "压测失败" in state.text and "回放失败" in state.text and "worker unavailable" in state.text
+    assert secret not in state.text and manager.meter.view()["failures"] == 0
+    manager.store.state.modal_budget_usd = .00001
+    count = len(runs)
+    assert trader.post(root+"test", json={"app":"demo"}).json()["reason"] == "budget"
+    assert len(runs) == count
 
 
 def test_modal_missing_app_deploys_only_on_request_and_rechecks_both_functions(trader, monkeypatch):
@@ -204,7 +229,11 @@ def test_modal_missing_app_deploys_only_on_request_and_rechecks_both_functions(t
             calls.append(name)
             if name == "replay_trade_plan_history" and calls.count(name) > 1:
                 raise LookupError()
-        return SimpleNamespace(hydrate=hydrate)
+        def run(jobs):
+            if name == "replay_trade_plan_history":
+                return [{"history_missing": True}]
+            return [simulate(job, paths=1000) for job in jobs]
+        return SimpleNamespace(hydrate=hydrate, map=run)
 
     sdk = SimpleNamespace(App=SimpleNamespace(lookup=lookup), Function=SimpleNamespace(from_name=function),
                           Client=SimpleNamespace(from_credentials=lambda *pair: connection))
@@ -227,6 +256,7 @@ def test_modal_missing_app_deploys_only_on_request_and_rechecks_both_functions(t
         sleep(.03)
     status = trader.get(root+"status")
     assert status.json()["state"] == "deployed" and "test-secret" not in status.text
+    assert status.json()["check"]["history_missing"] and "本地回放" in status.text
     assert calls == ["deploy", "simulate_trade_plan_batch", "replay_trade_plan_history"]
     assert not store.state.modal_enabled
 
@@ -235,6 +265,43 @@ def test_modal_missing_app_deploys_only_on_request_and_rechecks_both_functions(t
     from backend.integrations.modal_login import check_modal_app
     assert not check_modal_app(store, body["app"], deploy=True)["ok"]
     assert calls.count("deploy") == 1
+
+
+def test_modal_runtime_keeps_failure_detail_and_counts_only_real_reports(trader, monkeypatch):
+    from backend.modal_usage import ModalUsage
+    meter = trader.app.state.ai_trader.meter
+    store = meter.t.store
+    store.state.modal_token_id, store.state.modal_token_secret = "ak-personal", "ts-personal"
+    store.state.tool_timeout_seconds = 80
+    monkeypatch.setattr("backend.plan_simulator.simulate", lambda job: {"paths": 600})
+    monkeypatch.setattr("backend.plan_simulator.replay", lambda job, history: {"sample_size": 2})
+    def remote(app, name, jobs, credentials):
+        assert credentials == ("ak-personal", "ts-personal")
+        if app == "slow":
+            raise TimeoutError()
+        if app == "stale":
+            return [None]
+        if app == "broken":
+            raise RuntimeError("ts-personal worker unavailable")
+        if name == "replay_trade_plan_history":
+            return [{"history_missing": True, "cpu_seconds": .2}]
+        return [{"paths": 4000, "cpu_seconds": 1}]
+    monkeypatch.setattr("backend.plan_simulator.remote_map", remote)
+    slow, = asyncio.run(batch([{}], app="slow", meter=meter))
+    assert "60 秒" in slow["fallback_reason"]
+    stale, = asyncio.run(batch([{}], app="stale", meter=meter, history={}))
+    assert "云端报告格式错误" in stale["fallback_reason"]
+    failed, = asyncio.run(batch([{}], app="broken", meter=meter))
+    assert failed["engine"] == "local_fallback" and "worker unavailable" in failed["fallback_reason"]
+    history, = asyncio.run(batch([{}], app="ready", meter=meter, history={}))
+    assert history["engine"] == "local_fallback" and "本地回放" in history["fallback_reason"]
+    success, = asyncio.run(batch([{}], app="ready", meter=meter))
+    assert success["engine"] == "modal"
+    usage = ModalUsage(meter.t).view()
+    assert usage["failures"] == 3 and usage["history_misses"] == 1 and usage["reports"] == 1
+    assert usage["seconds"] == 1.2 and usage["last_success"]["app"] == "ready"
+    assert usage["last_failure"]["app"] == "broken" and usage["last_failure"]["reason"] == failed["fallback_reason"]
+    assert "ts-personal" not in json.dumps(usage)
 
 
 def test_modal_without_history_uses_local_frames(monkeypatch):

@@ -1,4 +1,5 @@
 import asyncio
+import os
 from bisect import bisect_right
 from contextlib import contextmanager
 from decimal import Decimal as D
@@ -310,29 +311,56 @@ def remote_map(app, name, jobs, credentials=None):
         return list(function.map(jobs))
 
 
+def modal_failure(exc, app, stage, seconds, credentials):
+    kind = type(exc).__name__
+    if isinstance(exc, TimeoutError):
+        return f"Modal {stage}超时（等待上限 {seconds} 秒），请检查函数日志或调高工具超时"
+    if kind == "NotFoundError":
+        return f"Modal 未找到 {app} 的{stage}函数，请在接入设置中检查云端应用"
+    if kind in ("AuthError", "PermissionDeniedError"):
+        return f"Modal {stage}授权失败（{kind}），请核对登录工作区与函数调用权限"
+    from backend.integrations.ai_engine import _sanitize_detail
+    secrets = credentials or (os.getenv("MODAL_TOKEN_ID"), os.getenv("MODAL_TOKEN_SECRET"))
+    detail = _sanitize_detail(" ".join(str(exc).split()), secrets)[:180]
+    return f"Modal {stage}失败（{kind}）" + (f" · {detail}" if detail else "，请检查云端函数日志")
+
+
+async def cloud_batch(app, jobs, *, replaying, meter, probe=False):
+    if meter and not meter.available():
+        return [], "Modal 月度估算预算已用完，已跳过云端计算"
+    name = "replay_trade_plan_history" if replaying else "simulate_trade_plan_batch"
+    stage = "回放" if replaying else "网格压测" if len(jobs) > 1 else "压测"
+    store = meter.t.store if meter else None
+    credentials = store.modal_credentials() if store else None
+    seconds = (store.state.tool_timeout_seconds if store else 60) * 3 // 4
+    try:
+        options = {"credentials": credentials} if credentials else {}
+        rows = await asyncio.wait_for(asyncio.to_thread(remote_map, app, name, jobs, **options), seconds)
+        if len(rows) != len(jobs):
+            raise ValueError(f"期望 {len(jobs)} 份报告，收到 {len(rows)} 份")
+        if any(not isinstance(row, dict) for row in rows):
+            raise ValueError("云端报告格式错误，请检查部署版本")
+    except Exception as exc:
+        reason = modal_failure(exc, app, stage, seconds, credentials)
+        if meter and not probe:
+            meter.record([], app=app, stage=stage, failure=reason)
+        return [], reason
+    if meter:
+        meter.record(rows, app=app, stage=stage, probe=probe)
+    return rows, ""
+
+
 async def batch(jobs, *, app="", history=None, meter=None):
-    name = "simulate_trade_plan_batch" if history is None else "replay_trade_plan_history"
     fallback = {}
-    if app and (not meter or meter.available()):
-        try:
-            credentials = meter.t.store.modal_credentials() if meter else None
-            options = {"credentials": credentials} if credentials else {}
-            rows = await asyncio.wait_for(asyncio.to_thread(remote_map, app, name, jobs, **options), 8)
-        except Exception as exc:
-            if isinstance(exc, TimeoutError):
-                stage = "压测" if history is None else "回放"
-                fallback["fallback_reason"] = f"Modal {stage}超时（8 秒），已转本地计算"
-            elif type(exc).__name__ == "NotFoundError":
-                fallback["fallback_reason"] = f"Modal 未找到 {app} 或 {name}，请在接入设置中检查云端应用"
-            if meter:
-                meter.record([], failed=True)
+    if app:
+        rows, reason = await cloud_batch(app, jobs, replaying=history is not None, meter=meter)
+        if reason:
+            fallback["fallback_reason"] = reason
+        elif history is not None and any(row.get("history_missing") for row in rows):
+            fallback["fallback_reason"] = "Modal 尚无历史行情，已转本地回放"
         else:
-            if meter:
-                meter.record(rows)
-            if history is not None and any(row.get("history_missing") for row in rows):
-                fallback["fallback_reason"] = "Modal 尚无历史行情，已转本地回放"
-            else:
-                return [dict(r, engine="modal") for r in rows]
+            return [dict(r, engine="modal") for r in rows]
+
     def local():
         data = history() if callable(history) else history
         return [dict(simulate(j) if history is None else replay(j, data), engine="local_fallback", **fallback) for j in jobs]
@@ -356,4 +384,5 @@ async def optimize(job, cap, app, meter=None, limits=None):
     grid = [{**r, **{k: j[k] for k in ("leverage", "sl_atr_mult", "hard_stop_loss")}} for r, j in zip(results, jobs)]
     best = max((r for r in grid if stress_ok(r, limits)), default=None,
                key=lambda r: D(r["expected_value_usdt"]) * r["leverage"] / (1 + abs(D(r["cvar_99_usdt"]))))
-    return {"best": best, "grid": grid, "engine": grid[0]["engine"] if grid else "local_fallback"}
+    return {"best": best, "grid": grid, "engine": grid[0]["engine"] if grid else "local_fallback",
+            "fallback_reason": grid[0].get("fallback_reason") if grid else None}

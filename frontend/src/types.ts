@@ -73,7 +73,9 @@ export interface Monitor {
   portfolio:{beta_notional:string; alt_risk_usdt:string; btc_down_10:string; btc_up_10:string; pairs:{a:string;b:string;correlation:string}[]
              joint_samples:number; worst_joint_4h:string|null; crash_20_pct:string}
   wake:{reason?:string; retry_at?:number; pending?:string[]; evaluated?:number; retries?:number}
-  modal:{month:string; reports:number; failures:number; seconds:number; estimated_usd:string; budget_usd:string; near_limit:boolean; exhausted:boolean; enabled:boolean}
+  modal:{month:string; reports:number; failures:number; history_misses?:number; seconds:number; estimated_usd:string; budget_usd:string; near_limit:boolean; exhausted:boolean; enabled:boolean
+    last_failure?:{at:string;app:string;stage:string;reason:string}
+    last_success?:{at:string;app:string;stage:string}}
 }
 
 export interface Journal {
@@ -113,9 +115,11 @@ export interface OkxSlotView {
   passphrase_masked: string
 }
 
+export interface ModalCheck {ok:boolean;detail:string;reason?:string;environment?:string;history_missing?:boolean}
+
 export interface ModalLoginView {
   state:string; installed:boolean; logged_in:boolean; external:boolean; workspace:string
-  running:boolean; auth_url:string; code:string; message:string; deployment_app?:string
+  running:boolean; auth_url:string; code:string; message:string; deployment_app?:string; check?:ModalCheck
 }
 
 export type Profile = 'steady'|'balanced'|'active'
@@ -202,6 +206,7 @@ interface Stress {
   raw_ev_usdt?:string; correction?:string; single_exit_reason?:string; budget_ev_usdt?:string
   checks?:{name:string;actual:string;limit:string;passed:boolean;note:string}[]
   fallback_reason?:string
+  replay?:{fallback_reason?:string}
   fill_prob?: number; partial_fill_prob?: number; unit_ev?: string; rejected?: string
   notional_usdt: string; paths: number
   engine: string; expected_value_usdt: string; cvar_99_usdt: string; hit_sl_prob: number

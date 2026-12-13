@@ -1,4 +1,4 @@
-import { shortTime, timestampMs } from './time'
+import { logTime, shortTime, timestampMs } from './time'
 import {translateStrategy,coin,number,percent,tone,type Account,type Journal,type Decision,type Monitor,type Plan} from './types'
 
 function time(ts?:string|number) {
@@ -65,7 +65,11 @@ export function CustodyMonitor({data:m, account, decisions, plans}:{data?: Monit
           {m.models.map(c => <p key={c.role}><strong>{c.role} · {c.model || c.provider}</strong>
             <br/><small>最近成功 {time(c.last_success)} · {number(c.latency_ms)} ms · 连续失败 {c.failures ?? 0}</small></p>)}
           {usage && <p>Modal · {usage.enabled ? usage.month+'（UTC 计费月）' : '未启用'}<br/>
-            <small>成功报告 {usage.reports} · 回退 {usage.failures} · 计算 {number(usage.seconds)} 秒</small><br/>
+            <small>成功报告 {usage.reports} · 失败回退 {usage.failures} · 缺行情本地回放 {usage.history_misses ?? 0}</small><br/>
+            {usage.last_success && <small>最近成功 {logTime(usage.last_success.at)} · {usage.last_success.app} · {usage.last_success.stage}<br/></small>}
+            {usage.last_failure ? <small className="yellow">最近失败 {logTime(usage.last_failure.at)} · {usage.last_failure.app} · {usage.last_failure.reason}<br/></small> :
+              usage.failures > 0 && <small>旧版未记录失败原因，请在接入设置中点击「检查云端应用」试算。<br/></small>}
+            <small>已返回的计算用时 {number(usage.seconds)} 秒（含试算）</small><br/>
             <small>函数运行费用估算 {number(usage.estimated_usd,5)} / {usage.budget_usd} USD · 以账单为准</small></p>}
         </div>
         {portfolio && <div className="inset"><h3>组合压力情景 · USDT</h3>

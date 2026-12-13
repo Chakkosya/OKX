@@ -525,7 +525,7 @@ export function IntegrationsPanel({ api, onRefresh, onDirtyChange }: {
             <label>Modal 应用名称<input required value={modalApp} onChange={e => setModalApp(e.target.value)}/></label>
             <label>月度函数运行预算估算（USD）<input required type="number" min="0.001" step="any" value={budget} onChange={e => setBudget(e.target.value)}/></label>
             <small>达到估算预算后自动转本地，不含云端巡检、存储和容器空闲费用。</small>
-            <small>在顶部登录 Modal 并检查应用后开启。止损始终在本地与交易所执行。</small>
+            <small>云端最多等待 {Math.floor(toolTimeout * 3 / 4)} 秒（工具超时的 75%），剩余时间留给本地计算。止损始终在本地与交易所执行。</small>
           </div>
 
           <small>选币上限 {decisionTimeout || autoBudget} 秒 · 持仓复评上限 {decisionTimeout || 30+timeoutSeconds+reserveTimeout+voteTimeout} 秒。

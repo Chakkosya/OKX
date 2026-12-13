@@ -48,7 +48,7 @@ def create_app(settings: Settings | None = None, dist_dir: Path | None = None) -
         ai_trader = AiTraderService(service, store, ai_engine)
         application.state.integrations = store
         application.state.agy_login = agy_login
-        application.state.modal_login = ModalLogin(store)
+        application.state.modal_login = ModalLogin(store, ai_trader.meter)
         application.state.ai_engine = ai_engine
         application.state.trading = service
         application.state.ai_trader = ai_trader

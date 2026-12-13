@@ -24,10 +24,18 @@ class ModalUsage:
     def available(self):
         return not self.view()["exhausted"]
 
-    def record(self, rows, failed=False):
+    def record(self, rows, *, app="", stage="", failure="", probe=False):
         old = self.view()
-        self.data["reports"] += len(rows)
-        self.data["failures"] += int(failed)
+        if not probe:
+            event = dict(at=datetime.now(timezone.utc).isoformat(), app=app, stage=stage)
+            if failure:
+                self.data["failures"] += 1
+                self.data["last_failure"] = dict(event, reason=failure)
+            elif any(row.get("history_missing") for row in rows):
+                self.data["history_misses"] = self.data.get("history_misses", 0) + 1
+            else:
+                self.data["reports"] += len(rows)
+                self.data["last_success"] = event
         self.data["seconds"] += sum(r.get("cpu_seconds", 0) for r in rows)
         atomic_write_json(self.path, self.data)
         current = self.view()

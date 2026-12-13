@@ -69,6 +69,8 @@ function Trace({tools}:{tools:Decision['tools']}) {
           策略期望 {number(result.expected_value_usdt,4)} USDT
           {result.budget_ev_usdt!=null && ' · 实际预算期望 '+number(result.budget_ev_usdt,4)+' USDT'}
           {result.unit_ev && ' · 单位风险收益 '+number(result.unit_ev,4)}</p>}
+        {result.fallback_reason && <p className="yellow">{result.fallback_reason}</p>}
+        {result.replay?.fallback_reason && <p className="yellow">{result.replay.fallback_reason}</p>}
         {result.single_exit_reason && <p>{result.single_exit_reason}</p>}
         {!!result.checks?.length && <div className="table-wrap"><table><thead><tr>
           <th>压测与风控</th><th>实际值</th><th>限制与差距</th><th>结论</th></tr></thead>

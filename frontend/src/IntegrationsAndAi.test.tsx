@@ -239,7 +239,25 @@ it('keeps both account logins visible with an OpenAI primary and exposes their a
   await user.click(screen.getByText('登录 Modal'))
   expect(await screen.findByText(/打开 Modal 授权页/)).toHaveAttribute('href','https://modal.com/login')
   expect(screen.getByText('ABCD')).toBeVisible()
+  expect(calls[1][1]).toEqual({app:'okx-market-intel'})
   expect(calls.map(c=>c[0])).toEqual(['/integrations/ai/agy-login/start','/integrations/modal/login'])
+})
+
+it('shows a failed cloud trial separately from the saved login and shows runtime diagnostics in Beijing time', async () => {
+  const at='2026-12-12T21:19:37Z'
+  const {user,calls}=setup({'/account':{...account,risk:{}},
+    '/ai/monitor':{models:[],candidates:[],wake:{},modal:{enabled:true,month:'2026-12',reports:0,failures:73,history_misses:3,
+      seconds:0,budget_usd:'30',estimated_usd:'0',last_failure:{at,app:'lab-test',stage:'压测',reason:'Modal 压测超时'}}},
+    '/integrations/modal/status':{installed:true,logged_in:true,workspace:'lab',state:'check_failed',
+      deployment_app:'okx-market-intel',check:{ok:false,detail:'压测试算失败，回放通过'}},
+  })
+  await user.click(await screen.findByText('运行日志与模型健康'))
+  expect(screen.getByText(/失败回退 73 · 缺行情本地回放 3/)).toBeVisible()
+  expect(screen.getByText(/lab-test · Modal 压测超时/)).toHaveTextContent(logTime(at))
+  await user.click(screen.getByText('接入与风控设置'))
+  expect(await screen.findByText('已登录 lab')).toBeVisible()
+  expect(screen.getByText('压测试算失败，回放通过')).toHaveClass('red')
+  expect(calls).toEqual([])
 })
 
 it('offers a confirmed Modal deployment for a missing app and keeps existing apps intact', async () => {

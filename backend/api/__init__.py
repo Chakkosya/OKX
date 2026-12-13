@@ -10,7 +10,6 @@ from pydantic import BaseModel, Field, SecretStr
 
 from backend.auth import COOKIE, origin_allowed, require_auth
 from backend.integrations.agy_login import AgyLoginManager
-from backend.integrations.modal_login import check_modal_app
 from backend.integrations.ai_engine import AiEngine, validate_openai_base_url
 from backend.integrations.ai_trader import AiTraderService
 from backend.integrations.store import trading_profile, AiConfig, IntegrationStore, ReasoningEffort, is_blank_or_masked
@@ -428,12 +427,16 @@ async def modal_status(request: Request):
     return request.app.state.modal_login.view()
 
 
+class ModalLoginRequest(BaseModel):
+    app: str | None = Field(default=None, pattern="^[a-zA-Z0-9_-]{1,64}$")
+
+
 @protected.post("/integrations/modal/login")
-async def modal_login(request: Request):
-    return await request.app.state.modal_login.start()
+async def modal_login(request: Request, body: ModalLoginRequest | None = None):
+    return await request.app.state.modal_login.start(body.app if body else None)
 
 
-class ModalToken(BaseModel):
+class ModalToken(ModalLoginRequest):
     token_id: SecretStr
     token_secret: SecretStr
 
@@ -441,7 +444,7 @@ class ModalToken(BaseModel):
 @protected.post("/integrations/modal/token")
 async def modal_token(body: ModalToken, request: Request):
     return await request.app.state.modal_login.set_token(body.token_id.get_secret_value().strip(),
-                                                         body.token_secret.get_secret_value().strip())
+                                                         body.token_secret.get_secret_value().strip(), body.app)
 
 
 @protected.post("/integrations/modal/cancel")
@@ -460,15 +463,14 @@ class ModalCheck(BaseModel):
 
 @protected.post("/integrations/modal/deploy")
 async def deploy_modal(body: ModalCheck, request: Request):
-    return request.app.state.modal_login.deploy(body.app)
+    return request.app.state.modal_login.start_probe(body.app, deploy=True)
 
 
 @protected.post("/integrations/modal/test")
-async def test_modal(body: ModalCheck, store: IntegrationStore = Depends(integration_store)):
-    try:
-        return await asyncio.wait_for(asyncio.to_thread(check_modal_app, store, body.app), timeout=15)
-    except TimeoutError:
-        return dict(ok=False, detail="检查 Modal 应用超时，请检查网络和工作区")
+async def test_modal(body: ModalCheck, request: Request):
+    manager = request.app.state.modal_login
+    manager.start_probe(body.app)
+    return await manager.task
 
 
 class ProtectionRequest(BaseModel):
