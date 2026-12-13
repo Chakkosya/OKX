@@ -1,8 +1,14 @@
 import asyncio
+import json
 from time import time
 
+import httpx
+import pytest
+
+from backend.integrations.ai_trader import TradePlan, simulation_for
 from backend.integrations.store import IntegrationStore
 from backend.okx.models import TradingError
+from plan_cases import SOL, ETH, plan
 from test_integrations_and_ai import configure
 
 
@@ -129,3 +135,101 @@ def test_monitor_separates_filtering_from_feed_failure_and_uses_absolute_move(tr
     t.raw = raw
     report = trader.get("/api/ai/monitor").json()
     assert report["filtered"] == {"置信度未达到门槛": 2} and not report["degraded"]
+
+
+@pytest.mark.parametrize("endpoint", ["responses", "chat/completions"])
+def test_repeated_auto_selection_with_structured_analysis(trader, monkeypatch, endpoint):
+    app = trader.app.state
+    engine = app.ai_engine
+    complete = engine.complete
+    raw = configure(trader, monkeypatch, auto=True)
+    monkeypatch.setattr(engine, "complete", complete)
+    t = app.trading
+    t.raw = raw
+    t.store.state.ai.base_url = "https://example.org/v1/" + endpoint
+    t.store.state.auto_wake = True
+    t.store.state.voting = False
+    comparison = dict(tool="compare_candidates", args={"symbols": [SOL, ETH]})
+    parameters = simulation_for(TradePlan(**plan())).model_dump(mode="json")
+    sim = dict(type="tool_call", tool="simulate_trade_plan", args=parameters)
+    analysis = dict(market_diagnosis={"BTC": "趋势"}, bull_case=["突破", "放量"], bear_case={"风险": "回撤"},
+                    candidate_comparison=[{"symbol": SOL, "reason": ["强势", "放量"]},
+                                          {"symbol": ETH, "reason": {"结构": "震荡"}}],
+                    key_levels=[98, 100.5], tool_verification_summary={"net_ev": 10},
+                    re_evaluate_trigger={"合约": SOL, "条件": "收盘站上100"})
+    hold = dict(action="hold", summary="等待确认", analysis=analysis, plan={})
+    brief_hold = dict(action="hold", summary="等待确认", plan=None)
+    select = dict(action="create_trade_plan", summary="回踩确认", analysis=dict(analysis, re_evaluate_trigger=""),
+                  plain_brief=dict(big_picture="趋势", why_this_coin=["强势", "放量"], battle_plan="回踩",
+                                   risk_reward_plain="按预算", lesson_takeaway="等确认"),
+                  plan={"instrument": SOL, "runaway_price": "108"})
+    replies = [comparison, hold, comparison, brief_hold, comparison, sim, select]
+    seen = []
+
+    def reply(request):
+        body = json.loads(request.content)
+        assert request.url.path.endswith(endpoint)
+        if endpoint == "responses":
+            assert body["store"] is False and "previous_response_id" not in body
+            prompt = body["input"]
+        else:
+            assert [m["role"] for m in body["messages"]] == ["system", "user"]
+            prompt = body["messages"][1]["content"]
+        seen.append(prompt)
+        text = json.dumps(replies.pop(0), ensure_ascii=False)
+        if endpoint == "responses":
+            return httpx.Response(200, json={"output": [{"type": "message", "content": [
+                {"type": "output_text", "text": text}]}]})
+        return httpx.Response(200, json={"choices": [{"message": {"content": text}}]})
+
+    monkeypatch.setattr(engine, "_http_client_factory",
+                        lambda **kw: httpx.AsyncClient(transport=httpx.MockTransport(reply), **kw))
+
+    async def run():
+        now = time()
+        for i, light in enumerate(("GREEN", "YELLOW", "GREEN")):
+            raw["global_regime"]["light"] = light
+            await t.runtime.wake_once(now + 310*i)
+            await t.runtime.wake_once(now + 310*i + 4)
+            record = app.ai_trader._audit[0]
+            assert record["source"] == "automatic" and not record.get("format_retry")
+            assert record["outcome"] == ("ai_hold" if i < 2 else "plan_created"), record.get("summary")
+            if i == 1:
+                assert record["analysis"]["re_evaluate_trigger"] and not t.active
+            else:
+                assert record["analysis"]["candidate_comparison"][SOL] == "强势、放量"
+                assert record["analysis"]["key_levels"] == "98、100.5"
+            assert "retry_at" not in t.engine.state["wake"]
+
+    asyncio.run(run())
+    assert len(seen) == 7 and all("等待确认" not in p for p in seen)
+    assert len(t.active) == 1 and t.active[0]["instrument"] == SOL
+    actual = app.ai_trader._audit[0]["plan"]
+    assert simulation_for(TradePlan(**actual)).model_dump(mode="json") == parameters
+    assert app.ai_trader._audit[0]["analysis"]["plain_brief"]["why_this_coin"] == "强势、放量"
+    assert actual["entry_cancel_rules"]["runaway_price"] == "108"
+    assert actual["post_entry_triggers"]["hard_stop_loss"] and actual["tdMode"] == "isolated"
+
+
+@pytest.mark.parametrize("selection,expected", [
+    ({"instrument": SOL, "runaway_price": "99"}, "方向"),
+    ({"instrument": ETH, "runaway_price": "108"}, "未压测"),
+    ({"instrument": SOL, "runaway_price": "108", "leverage": 3}, "格式"),
+])
+def test_compact_selection_cannot_override_the_verified_plan(trader, monkeypatch, selection, expected):
+    configure(trader, monkeypatch, auto=True)
+    service = trader.app.state.ai_trader
+    service.store.state.voting = False
+    analysis = dict(market_diagnosis="趋势", candidate_comparison={SOL: "强势", ETH: "震荡"},
+                    key_levels={"支撑": 98}, bull_case="放量", bear_case="回撤", tool_verification_summary="已测")
+    replies = [dict(tool="compare_candidates", args={"symbols": [SOL, ETH]}),
+               dict(tool="simulate_trade_plan", args=simulation_for(TradePlan(**plan())).model_dump(mode="json"))]
+
+    async def answer(*args, **kwargs):
+        response = replies.pop(0) if replies else dict(action="create_trade_plan", summary="选定", analysis=analysis, plan=selection)
+        return {"text": json.dumps(response)}
+
+    monkeypatch.setattr(service.ai_engine, "complete", answer)
+    result = asyncio.run(service.analyze(auto_execute=True))
+    assert result["action"] == "hold" and expected in result["summary"]
+    assert not service.trading.active

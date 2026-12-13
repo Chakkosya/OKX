@@ -280,7 +280,7 @@ def test_fifth_round_format_retry_is_stateless_and_preserves_risk_limits(trader,
     analysis = dict(market_diagnosis="趋势", candidate_comparison={SOL:"领涨", ETH:"偏弱"}, bull_case="放量",
                     bear_case="波动", key_levels="100", tool_verification_summary="通过")
     decision = dict(type="final_decision", action="create_trade_plan", plan=plan(), summary="入场", analysis=analysis)
-    malformed = dict(decision, summary="不应重复的主观原文", analysis=dict(analysis, key_levels=[100, 110]))
+    malformed = dict(decision, summary="不应重复的主观原文", analysis=dict(analysis, candidate_comparison="缺少按合约分组的对比"))
     if repair == "hold":
         malformed.update(action="hold", plan=None)
     corrected = malformed if repair == "invalid" else decision
@@ -297,7 +297,7 @@ def test_fifth_round_format_retry_is_stateless_and_preserves_risk_limits(trader,
     record = trader.post("/api/ai/analyze", json={}).json()
     assert len(calls) == 6 and record["format_retry"]["turn"] == 5
     prompt = calls[-1][1]
-    assert "analysis.key_levels 应为文本" in prompt and "不应重复的主观原文" not in prompt
+    assert "analysis.candidate_comparison 应为键值对象" in prompt and "不应重复的主观原文" not in prompt
     assert '"tool_call"' not in prompt
     assert [step["turn"] for step in record["tools"] if "turn" in step] == [1, 2, 3, 4]
     assert sum(step["tool"] == "simulate_trade_plan" for step in record["tools"]) == 1
@@ -305,6 +305,6 @@ def test_fifth_round_format_retry_is_stateless_and_preserves_risk_limits(trader,
         assert record["outcome"] == "plan_created" and calls[-1][0] == "backup"
     else:
         assert record["action"] == "hold" and not service.trading.active
-        reason = {"invalid":"analysis.key_levels 应为文本", "changed":"剧本与压测参数不一致",
+        reason = {"invalid":"analysis.candidate_comparison 应为键值对象", "changed":"剧本与压测参数不一致",
                   "hold":"观望格式修正不得改变交易动作"}
         assert reason[repair] in record["summary"]
