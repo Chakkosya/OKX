@@ -2,7 +2,12 @@ type Timestamp = string | number
 
 export function timestampMs(value: Timestamp): number {
   if (typeof value === 'number') return value < 1e12 ? value * 1000 : value
-  return Date.parse(value)
+  const stamp = value.trim()
+  if (/^\d{10}(\.\d+)?$|^\d{13}$/.test(stamp)) return timestampMs(Number(stamp))
+  // Exported display values are already in Beijing time. API timestamps default to UTC.
+  if (/^\d{4}\/\d\d\/\d\d \d\d:\d\d:\d\d$/.test(stamp)) return Date.parse(stamp.replaceAll('/', '-').replace(' ', 'T') + '+08:00')
+  if (/^\d{4}-\d\d-\d\d[T ]\d\d:\d\d(:\d\d(\.\d+)?)?$/.test(stamp)) return Date.parse(stamp.replace(' ', 'T') + 'Z')
+  return Date.parse(stamp)
 }
 
 function formatter(options: Intl.DateTimeFormatOptions) {
@@ -23,4 +28,3 @@ export const dateTime = formatter({ ...date, ...minutes })
 export const logTime = formatter({ ...date, ...clock })
 export const shortTime = formatter({ month: 'numeric', day: 'numeric', ...clock })
 export const calendarDate = formatter(date)
-export const clockTime = formatter(clock)

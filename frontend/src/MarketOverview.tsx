@@ -1,6 +1,6 @@
 import { useState } from 'react'
 import { payload, type Api } from './api'
-import { logTime } from './time'
+import { logTime, timestampMs } from './time'
 import { Hint } from './TradingGuide'
 import { alignment, channelNames, coin, modes, number, percent, type Account, type Monitor } from './types'
 
@@ -44,7 +44,7 @@ export function MarketOverview({api,account,monitor:m,refresh,openSettings}:{
   const reasons = Object.entries(stats?.block_reasons ?? {}).sort((a,b)=>b[1]-a[1])
   const held = reasons.reduce((sum,[,n])=>sum+n,0)
   const next = macro.next_event
-  const minutes = next && Math.max(0,Math.ceil((Date.parse(next.timestamp) - Date.now()) / 60000))
+  const minutes = next && Math.max(0,Math.ceil((timestampMs(next.timestamp) - Date.now()) / 60000))
   async function refreshMarket() {
     setLoading(true)
     setMessage('')

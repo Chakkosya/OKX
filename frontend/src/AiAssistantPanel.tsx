@@ -85,7 +85,8 @@ function Report({ decision: d, expanded=false }: {decision: Decision;expanded?:b
   return <article className="report">
     <Guide decision={d}/>
     {!expanded && <div className="section-head"><h3 className={d.downgraded ? 'red' : ''}>{d.action === 'hold' ? '观望 · ' : ''}{translateStrategy(d.summary)}</h3>
-      <small>{logTime(d.created_at)}</small></div>}
+      <small>{d.completed_at ? '评估完成 ' : '记录时间 '}{logTime(d.completed_at ?? d.created_at)}</small></div>}
+    {d.completed_at && <small>评估开始 {logTime(d.created_at)}{expanded && ' · 完成 '+logTime(d.completed_at)}</small>}
     <p className="muted">{d.source==='review' ? '持仓复评' : d.source==='automatic' ? '自动唤醒' : d.source==='manual' ? '主动扫描' : '历史记录'}
       {d.instruction && ' · '+translateStrategy(d.instruction)}　{d.model_called===false?'规则判断 · 未调用模型':(d.model || d.provider || '')}
       {d.model_called && ' · 思维强度 '+(d.reasoning_effort==='auto'?'默认':d.reasoning_effort)}
@@ -97,7 +98,7 @@ function Report({ decision: d, expanded=false }: {decision: Decision;expanded?:b
       {d.source !== 'review' && ' · 压测或回放每次 '+d.timeout_budget.tool+' 秒'}
       {d.timeout_budget.rounds > 0 && ' · 评审 '+d.timeout_budget.rounds+' 轮，每人单次 '+d.timeout_budget.voters.join(' / ')+' 秒'}</small>}
     {facts && <div className="evidence">
-      <div className="section-head"><strong>当时的市场与筛选依据</strong><small>{facts.timestamp ? logTime(facts.timestamp):'暂无快照'}</small></div>
+      <div className="section-head"><strong>当时的市场与筛选依据</strong><small>{facts.timestamp ? '行情快照 '+logTime(facts.timestamp):'暂无快照'}</small></div>
       <p>扫描 {facts.scanned ?? '—'}　观察 {facts.universe}　精选 {facts.qualified}　门槛 {percent(facts.threshold)}</p>
       <p>{facts.market_diagnosis}</p>
       {facts.news.map((n,i)=><div className="news-evidence" key={i}>
@@ -176,13 +177,14 @@ export function DecisionLog({api,revision}:{api:Api;revision:string}) {
     <MemoryPanel api={api} revision={revision+':'+seq}/>
     <div className="mode-group">{logFilters.map(([key,label])=><button key={key} aria-pressed={filter===key}
       onClick={()=>{setFilter(key);setOffset(0)}}>{label}</button>)}</div>
-    <input type="search" aria-label="搜索托管日志" placeholder="搜索合约、模型、触发原因或记录编号" value={query}
+    <input type="search" aria-label="搜索托管日志" placeholder="搜索合约、模型、记录编号或北京时间（年/月/日 时:分:秒）" value={query}
       onChange={e=>{setQuery(e.target.value);setOffset(0)}}/>
     {error && <p className="red" role="alert">{error}</p>}
     {page && <><small>当前通道共 {page.total} 条匹配记录 · 北京时间（UTC+8） · 展开查看依据、表决、执行与结算</small>
       {page.items.map(d=><details className="log-entry" key={d.audit_id}>
         <summary>
-          <span className="log-meta">{logTime(d.created_at)}　{d.source==='review'?'持仓复评':d.source==='manual'?'主动扫描':d.source==='automatic'?'自动唤醒':'历史记录'}</span>
+          <span className="log-meta">{filter==='closed' && d.trade ? '平仓 '+logTime(d.trade.closed_at) :
+            (d.completed_at ? '完成 ' : '记录 ')+logTime(d.completed_at ?? d.created_at)}　{d.source==='review'?'持仓复评':d.source==='manual'?'主动扫描':d.source==='automatic'?'自动唤醒':'历史记录'}</span>
           <strong className={d.downgraded?'red':d.action==='hold'?'':'green'}>{d.instrument && coin(d.instrument)+' · '}{d.outcome ? outcomes[d.outcome] : recordLabels[d.action] || d.action}</strong>
           <span>{translateStrategy(d.summary)}</span>{d.trade && <b className={tone(d.trade.net_pnl_usdt)}>　{d.trade.net_pnl_usdt==null?'待结算':number(d.trade.net_pnl_usdt)+' USDT'}</b>}
         </summary>
@@ -272,6 +274,7 @@ export function AiAssistantPanel({api,account,latest,monitor,plans,journal,refre
     </div>
     {error && <p role="alert" className="error">{error}</p>}
     {monitor?.running && <p role="status">正在处理 · {monitor.running.stage}
+      {monitor.running.created_at && ' · 开始于 '+logTime(monitor.running.created_at)}
       {monitor.running.timeout_budget && ' · 整轮上限 '+monitor.running.timeout_budget.total+' 秒'}　记录编号 {monitor.running.audit_id}</p>}
     {latest && <Report decision={latest}/>}
     <h3 className="divider">运行中剧本 · {active.length}</h3>

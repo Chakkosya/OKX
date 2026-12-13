@@ -43,6 +43,7 @@ interface TimeoutBudget {
 }
 
 export interface Monitor {
+  server_time?: number
   market_macro_view?: {
     above_ema20_pct:number|null; above_ema50_pct:number|null; ema20_count:number; ema50_count:number
     btc_7d_pct:number|null; non_btc_7d_pct:number|null; btc_minus_others_pct:number|null
@@ -59,7 +60,7 @@ export interface Monitor {
     stablecoins:{status?:string;usdt_price?:number;usdc_price?:number;max_deviation_pct?:number;threshold_pct?:number}
     ranking:{symbol:string;direction?:string;calibrated_confidence:number;selected?:boolean;filter_note_zh?:string;fallback_candidate?:boolean;mtf_alignment?:string}[]
   }
-  running?: {audit_id:string;stage:string;source:string;timeout_budget?:TimeoutBudget}
+  running?: {audit_id:string;created_at?:string;stage:string;source:string;timeout_budget?:TimeoutBudget}
   filtered?: Record<string, number>
   shadow_run?:{continuous:number;seconds:number;interruptions:number;fresh:boolean;rest_samples:number}
   busy: boolean
@@ -224,6 +225,7 @@ export interface Decision {
   independent?:{role:string;model:string;reason:string;approve:boolean}[]
   summary: string
   created_at: string
+  completed_at?: string
   downgraded?: boolean
   analysis: {
     re_evaluate_trigger?:string

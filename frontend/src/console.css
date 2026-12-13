@@ -55,6 +55,10 @@
   box-shadow:0 8px 28px #0008; border-color:currentColor; font-size:.9rem; overflow-wrap:anywhere;
 }
 .toast button { flex:none; padding:4px 9px; }
+.beijing-clock { display: grid; gap: 3px; white-space: nowrap; }
+.beijing-clock time { font: .8rem var(--mono); color: #d3e0d6; }
+.top-inner { flex-wrap: wrap; padding-block: 10px; }
+.top-actions { flex-wrap: wrap; }
 .console-tabs a { text-decoration:none; padding:10px; white-space:nowrap; color:var(--accent); }
 .setup-list, .market-facts { display:grid; gap:16px; margin:16px 0; }
 .setup-list { list-style:none; padding:0 0 18px; border-bottom:1px solid var(--border); grid-template-columns:repeat(auto-fit,minmax(min(100%,150px),1fr)); }
@@ -78,6 +82,8 @@
 }
 @media (max-width: 520px) {
   .top-actions .connection { display:none; }
+  .top-actions { width: 100%; justify-content: space-between; }
+  .beijing-clock { display: inline-flex; gap: 6px; align-items: baseline; }
   .console .metrics { gap:12px; }
   .console .metrics strong { font-size:.95rem; }
   .console .scan button { flex:1 1 100%; }

@@ -25,6 +25,7 @@ from backend.journal import voter_stats
 from backend.modal_usage import ModalUsage
 from backend.risk import (Entry, RiskViolation, Strategy, Strict, TradePlan, check, leverage_cap,
                           portfolio, size_trade_plan, stress_ok, validate_and_size_trade_plan)
+from backend.time_display import beijing_time
 from backend.trading import TradingService
 from intel.config import IntelStore, utc_iso
 from intel.universe import BTC, whitelist
@@ -371,7 +372,7 @@ class AiTraderService:
         onboarding = dict(paper_settled=settled["paper"], shadow_settled=settled["shadow"],
                           shadow_continuous_seconds=continuous, shadow_ready=continuous >= 604800 and settled["shadow"] >= 2,
                           live=t.mode == "okx_live")
-        return dict(market=market, setup=setup, decision_stats=self.decision_stats(), news_alerts=news,
+        return dict(server_time=time.time(), market=market, setup=setup, decision_stats=self.decision_stats(), news_alerts=news,
                     market_macro_view=t.raw.get("market_macro_view"), onboarding_progress=onboarding, running=self.running, shadow_run=t.engine.state.get("shadow_run"), modal=self.meter.view(),
                     portfolio=portfolio(t.active, t.raw.get("technical", {})), busy=self.busy,
                     filtered=dict(filtered.most_common()), models=[dict(role=role, provider=c.provider, model=c.model, reasoning_effort=c.reasoning_effort,
@@ -437,7 +438,12 @@ class AiTraderService:
         for rows in (self._audit, self.archived()):
             for r in rows:
                 if r.get("mode") == self.trading.mode:
-                    yield self.clean(dict(r, trade=trades.get(r.get("proposal_id"))))
+                    trade = trades.get(r.get("proposal_id"))
+                    yield self.clean(dict(r, trade=trade,
+                        created_at_beijing=beijing_time(r.get("created_at")),
+                        completed_at_beijing=beijing_time(r.get("completed_at")),
+                        snapshot_at_beijing=beijing_time((r.get("evidence") or {}).get("timestamp")),
+                        closed_at_beijing=beijing_time(trade.get("closed_at") if trade else None)))
 
     @staticmethod
     def stat_row(r):
@@ -488,13 +494,20 @@ class AiTraderService:
             symbol = row.get("instrument") or (row.get("plan") or {}).get("instrument", "")
             text = " ".join([symbol, row.get("summary", ""), row.get("failover_reason", ""), row.get("instruction", ""), row.get("model", ""),
                              row.get("audit_id", ""), ref or "", *row.get("evidence", {}).get("candidate_comparison", {})])
+            if query:
+                text += " " + " ".join(beijing_time(stamp) for stamp in (
+                    row.get("created_at"), row.get("completed_at"), (row.get("evidence") or {}).get("timestamp"),
+                    trade.get("closed_at") if trade else None))
             if query and query.casefold() not in text.casefold():
                 continue
             rows.append(dict(row, instrument=symbol, trade=trade, plan_status=plan.get("status") if plan else None,
                              events=plan.get("events", []) if plan else [], cancel_reason=plan.get("cancel_reason") if plan else None))
+        if kind == "closed":
+            rows.sort(key=lambda row: row["trade"]["closed_at"], reverse=True)
         return dict(total=len(rows), items=self.clean(rows[offset:offset + 10]))
 
     def save_record(self, record, started, raw=None):
+        record["completed_at"] = utc_iso(time.time())
         record["latency_ms"] = int((time.monotonic() - started) * 1000)
         record.pop("_answer", None)
         record["outcome"] = classification(record)
@@ -544,7 +557,7 @@ class AiTraderService:
         if now - getattr(self, "last_scan_failure", 0) < 300:
             return
         self.last_scan_failure = now
-        record = dict(audit_id=uuid.uuid4().hex, mode=self.trading.mode, created_at=utc_iso(now),
+        record = dict(audit_id=uuid.uuid4().hex, mode=self.trading.mode, created_at=utc_iso(now - (time.monotonic() - started)),
                       source="automatic", instruction="定时行情巡检", action="hold", status="hold",
                       model="", model_called=False, stage="刷新行情", downgraded=True, analysis={}, tools=[], votes=[],
                       summary=f"行情巡检失败（{type(exc).__name__}），等待下一轮刷新")

@@ -19,6 +19,7 @@ from backend.integrations.ai_trader import AiTraderService
 from backend.integrations.store import IntegrationStore, trading_profile
 from backend.risk import RiskPatch
 from backend.okx.models import TradingError
+from backend.time_display import beijing_time
 from backend.trading import TradingService
 from backend.runtime import Runtime
 from intel.config import IntelStore
@@ -123,9 +124,22 @@ def create_app(settings: Settings | None = None, dist_dir: Path | None = None) -
 app = create_app()
 
 
+def beijing_formatter(*, access=False, use_colors=None):
+    formatter = uvicorn.logging.AccessFormatter if access else uvicorn.logging.DefaultFormatter
+    fmt = uvicorn.config.LOGGING_CONFIG["formatters"]["access" if access else "default"]["fmt"]
+    result = formatter(fmt="%(asctime)s +08:00 " + fmt, use_colors=use_colors)
+    result.formatTime = lambda record, datefmt=None: beijing_time(record.created)
+    return result
+
+
 def main() -> None:
     settings = Settings()
-    uvicorn.run(create_app(settings), host=settings.app_host, port=settings.app_port, proxy_headers=False)
+    log_config = {**uvicorn.config.LOGGING_CONFIG, "formatters": {
+        "default": {"()": beijing_formatter},
+        "access": {"()": beijing_formatter, "access": True},
+    }}
+    uvicorn.run(create_app(settings), host=settings.app_host, port=settings.app_port, proxy_headers=False,
+                log_config=log_config)
 
 
 if __name__ == "__main__":

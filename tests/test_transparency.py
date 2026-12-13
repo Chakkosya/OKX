@@ -2,7 +2,9 @@ import asyncio
 import csv
 import io
 import json
+import logging
 import time
+from datetime import datetime
 from dataclasses import asdict
 from decimal import Decimal as D
 from threading import Event
@@ -11,6 +13,8 @@ import pytest
 
 from backend.integrations.ai_trader import simulation_for
 from backend.integrations.store import IntegrationStore
+from backend.main import beijing_formatter
+from backend.time_display import beijing_time
 from backend.plan_simulator import simulate
 from backend.risk import Limits, RiskManager, RiskViolation, TradePlan, stress_ok
 from conftest import KEY, PASSPHRASE, SECRET
@@ -144,6 +148,39 @@ def test_diagnostics_archive_export_and_stats(trader, monkeypatch):
     assert len(rows.json()) == len(list(csv.DictReader(io.StringIO(sheet.text)))) == 301
     for secret in secrets:
         assert secret not in rows.text + sheet.text + ai.audit_path.read_text("utf8") + ai.archive_path.read_text("utf8")
+
+
+def test_beijing_audit_search_export_and_closed_order(trader):
+    ai = trader.app.state.ai_trader
+    stamp = "2026-12-12T23:43:51Z"
+    close = datetime.fromisoformat("2026-12-13T00:10:00Z").timestamp()
+    ai.trading.trades.extend([dict(plan_id="first", closed_at=close), dict(plan_id="last", closed_at=close+1800)])
+    ai._audit.extend([
+        dict(mode=ai.trading.mode, analysis={}, audit_id="a", proposal_id="first", created_at=stamp,
+             completed_at="2026-12-13T07:44:41+08:00", evidence={"timestamp": "2026-12-12T15:43:51Z"}),
+        dict(mode=ai.trading.mode, analysis={}, audit_id="b", proposal_id="last", created_at="2026-12-12T14:00:00Z"),
+    ])
+    logs = trader.get("/api/ai/logs", params={"kind": "closed"}).json()
+    assert [r["audit_id"] for r in logs["items"]] == ["b", "a"]
+    assert trader.get("/api/ai/logs", params={"q": "2026/12/13 07:43:51"}).json()["total"] == 1
+    output = trader.get("/api/ai/logs/export").json()
+    assert output[0]["created_at"] == stamp and output[1]["completed_at_beijing"] == ""
+    assert beijing_time(output[0]["snapshot_at_beijing"]) == "2026/12/12 23:43:51"
+    assert beijing_time(str(int(close * 1000))) == output[0]["closed_at_beijing"]
+    csv_text = trader.get("/api/ai/logs/export?format=csv").content.decode("utf-8-sig")
+    for row in (output[0], next(csv.DictReader(io.StringIO(csv_text)))):
+        assert row["snapshot_at_beijing"] == "2026/12/12 23:43:51"
+        assert row["created_at_beijing"] == "2026/12/13 07:43:51"
+        assert row["completed_at_beijing"] == "2026/12/13 07:44:41"
+        assert row["closed_at_beijing"] == "2026/12/13 08:10:00"
+
+
+def test_server_log_time_uses_shanghai_for_messages_and_access():
+    for access in (False, True):
+        args = ("127.0.0.1", "GET", "/api/account", "1.1", 200) if access else ()
+        record = logging.LogRecord("uvicorn", logging.INFO, "", 0, "%s %s %s %s %s" if access else "OK", args, None)
+        record.created = datetime.fromisoformat("2026-12-12T23:43:51Z").timestamp()
+        assert beijing_formatter(access=access).format(record).startswith("2026/12/13 07:43:51 +08:00")
 
 
 def test_news_does_not_force_exit_and_lesson_fallback(trader):

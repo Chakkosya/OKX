@@ -618,7 +618,8 @@ def export_logs(format: Literal["json", "csv"] = "json", trader: AiTraderService
     if format == "json":
         return Response(json.dumps(rows, ensure_ascii=False, default=str), media_type="application/json", headers=headers)
     buf = io.StringIO()
-    fields = ["created_at", "audit_id", "mode", "source", "instrument", "outcome", "summary", "analysis",
+    fields = ["created_at_beijing", "completed_at_beijing", "snapshot_at_beijing", "closed_at_beijing",
+              "created_at", "completed_at", "audit_id", "mode", "source", "instrument", "outcome", "summary", "analysis",
               "funnel", "tools", "votes", "diagnostics", "review_context", "stress", "budget_preview", "trade"]
     writer = csv.DictWriter(buf, fieldnames=fields)
     writer.writeheader()

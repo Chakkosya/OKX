@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { clockTime } from './time'
+import { logTime, shortTime } from './time'
 import { MarketOverview } from './MarketOverview'
 import { Hint } from './TradingGuide'
 import { CustodyMonitor } from './CustodyMonitor'
@@ -7,6 +7,18 @@ import { AiAssistantPanel, DecisionLog } from './AiAssistantPanel'
 import { payload, type Api } from './api'
 import { IntegrationsPanel } from './IntegrationsPanel'
 import { coin, contractQuantity, direction, modes, number, percent, tone, type Account, type Decision, type Monitor, type Journal, type Plan } from './types'
+
+function BeijingClock({ serverTime }: {serverTime?: number}) {
+  const [now, setNow] = useState(Date.now)
+  useEffect(() => {
+    const offset = serverTime ? serverTime * 1000 - Date.now() : 0
+    const tick = () => setNow(Date.now() + offset)
+    tick()
+    const timer = window.setInterval(tick, 1000)
+    return () => window.clearInterval(timer)
+  }, [serverTime])
+  return <small className="beijing-clock">北京时间 <time>{logTime(now)}</time></small>
+}
 
 function Curve({ journal }: {journal: Journal}) {
   const points = journal.curve
@@ -141,7 +153,7 @@ export function Dashboard({ api, logout }: { api: Api; logout: () => Promise<voi
   const cooling = risk && risk.cooldown_until * 1000 > Date.now()
   const state = stopping ? '正在确认全平…' : stopped ? '已安全全平并停机' : paused ?
     risk?.profit_halt ? '日内利润回撤保护' : risk?.daily_halt ? '日亏损熔断' : risk?.weekly_halt ? '7 日回撤熔断' : (risk?.loss_streak ?? 0) >= 3 ? '连续止损暂停托管' : '已暂停新开仓' :
-    cooling ? '连亏冷静期 · 至 ' + clockTime(risk.cooldown_until) :
+    cooling ? '连亏冷静期 · 至 ' + shortTime(risk.cooldown_until) :
     !account ? '等待账户数据' :
     account?.auto ? '全自动托管中' : account?.ai_execution_mode === 'auto' ? '自动唤醒未运行' : '审批模式'
   return <>
@@ -153,12 +165,12 @@ export function Dashboard({ api, logout }: { api: Api; logout: () => Promise<voi
         <button aria-pressed={tab==='settings'} onClick={() => setTab('settings')}>接入与风控设置</button>
         <a href="/intel.html" target="_blank" rel="noopener">市场情报 ↗</a>
       </nav>
-      <div className="top-actions"><span className={'connection '+(online ? 'online' : 'offline')}><i/>{online ? '实时连接' : '重新连接中'}</span>
+      <div className="top-actions"><BeijingClock serverTime={monitor?.server_time}/><span className={'connection '+(online ? 'online' : 'offline')}><i/>{online ? '实时连接' : '重新连接中'}</span>
         <button onClick={() => { if (leaveSettings()) void logout().catch(e => setError(e.message)) }}>退出 / 锁定</button></div>
     </div></header>
     <main className="workspace console">
       {error && <div className="notice error" role="alert">{error} <button onClick={refresh}>刷新</button></div>}
-      {tab==='logs' ? <DecisionLog api={api} revision={[control,account?.mode,history[0]?.audit_id,journal?.trades[0]?.net_pnl_usdt,journal?.trades.map(t=>[t.lesson?.verdict,t.lesson?.source].join()).join(),...plans.map(p=>p.status+p.stop+p.tp1_filled)].join('/')}/> :
+      {tab==='logs' ? <DecisionLog api={api} revision={[control,account?.mode,history[0]?.audit_id,journal?.trades[0]?.closed_at,journal?.trades[0]?.net_pnl_usdt,journal?.trades.map(t=>[t.lesson?.verdict,t.lesson?.source].join()).join(),...plans.map(p=>p.status+p.stop+p.tp1_filled)].join('/')}/> :
        tab==='settings' ? <IntegrationsPanel api={api} onRefresh={refresh} onDirtyChange={setDirty}/> : <>
         <section className="panel portfolio">
           <div className="section-head">
@@ -170,7 +182,7 @@ export function Dashboard({ api, logout }: { api: Api; logout: () => Promise<voi
             <div><small>账户总净值 · USDT</small><h1>{number(account?.net_equity_usdt)}</h1>
               <div className="metrics">{[
                 ['累计净收益', journal?.total_pnl_usdt, journal?.total_pct],
-                ['今日收益', journal?.daily_pnl_usdt, journal?.daily_pct],
+                ['交易日收益（08:00 起）', journal?.daily_pnl_usdt, journal?.daily_pct],
                 ['净浮盈亏', account?.net_open_usdt],
               ].map(([label,value,pct]) => <div key={label}><small>{label}</small>
                 <strong className={tone(value)}>{number(value)}</strong>{pct != null && <small>{number(pct)}%</small>}</div>)}</div>

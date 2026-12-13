@@ -1,12 +1,21 @@
-import { shortTime } from './time'
+import { shortTime, timestampMs } from './time'
 import {translateStrategy,coin,number,percent,tone,type Account,type Journal,type Decision,type Monitor,type Plan} from './types'
 
 function time(ts?:string|number) {
   return ts == null ? '暂无' : shortTime(ts)
 }
 
+function elapsed(ts?:string|number, now?:number) {
+  if (!ts || !now) return null
+  const minutes = Math.floor((now * 1000 - timestampMs(ts)) / 60000)
+  if (!Number.isFinite(minutes)) return null
+  return <small>{minutes < -1 ? '时间晚于服务器' : minutes < 1 ? '刚刚' :
+    minutes < 60 ? minutes+' 分钟前' : Math.floor(minutes / 60)+' 小时前'}</small>
+}
+
 export function CustodyMonitor({data:m, account, decisions, plans}:{data?: Monitor;account?:Account;decisions:Decision[];plans:Plan[]}) {
   if (!m?.models || !account) return null
+  const last = decisions[0]?.completed_at ?? decisions[0]?.created_at
   const progress = m.onboarding_progress
   const usage = m.modal
   const portfolio = m.portfolio
@@ -37,8 +46,8 @@ export function CustodyMonitor({data:m, account, decisions, plans}:{data?: Monit
       <div><small>剧本占用</small><strong>{active.length} / {account.risk.max_concurrent_plans}</strong></div>
       <div><small>组合止损预算</small><strong>{number(used)}% / {number(cap)}%</strong>
         <progress value={used} max={cap}>组合风险占用</progress></div>
-      <div><small>最近巡检</small><strong>{time(m.scan)}</strong></div>
-      <div><small>最近决策</small><strong>{time(decisions[0]?.created_at)}</strong></div>
+      <div><small>行情快照</small><strong>{time(m.scan)}</strong>{elapsed(m.scan, m.server_time)}</div>
+      <div><small>最近决策</small><strong>{time(last)}</strong>{elapsed(last, m.server_time)}</div>
     </div>
     {failed.length > 0 && <p role="alert" className="yellow">{failed.map(c => c.role+' · '+c.error).join('　')}</p>}
     {usage?.enabled && usage.near_limit && <p className="yellow">{usage.exhausted ? '云端估算预算已用完，使用本地计算' : '云端估算预算已使用 80% 以上'}</p>}
@@ -55,7 +64,7 @@ export function CustodyMonitor({data:m, account, decisions, plans}:{data?: Monit
         <div className="inset"><h3>模型调用</h3>
           {m.models.map(c => <p key={c.role}><strong>{c.role} · {c.model || c.provider}</strong>
             <br/><small>最近成功 {time(c.last_success)} · {number(c.latency_ms)} ms · 连续失败 {c.failures ?? 0}</small></p>)}
-          {usage && <p>Modal · {usage.enabled ? usage.month : '未启用'}<br/>
+          {usage && <p>Modal · {usage.enabled ? usage.month+'（UTC 计费月）' : '未启用'}<br/>
             <small>成功报告 {usage.reports} · 回退 {usage.failures} · 计算 {number(usage.seconds)} 秒</small><br/>
             <small>函数运行费用估算 {number(usage.estimated_usd,5)} / {usage.budget_usd} USD · 以账单为准</small></p>}
         </div>
@@ -71,7 +80,7 @@ export function CustodyMonitor({data:m, account, decisions, plans}:{data?: Monit
       {!!m.degraded?.length && <p className="yellow">数据源降级 · {m.degraded.join('、')}</p>}
       {plans.filter(p => p.cancel_reason).slice(0,5).map(p => <p key={p.plan_id}>{coin(p.instrument)} · {p.cancel_reason}</p>)}
       {decisions.slice(0,10).map((r,i) => <p className="event-line" key={i}>
-        <small>{time(r.created_at)}　{r.model} {r.failover && '· 已切备用'}　{r.instruction}</small><br/>{translateStrategy(r.summary)}
+        <small>{r.completed_at ? '完成 ' : '记录 '}{time(r.completed_at ?? r.created_at)}　{r.model} {r.failover && '· 已切备用'}　{r.instruction}</small><br/>{translateStrategy(r.summary)}
         {r.votes.filter(v => !v.approve).map((v,j) => <span className="yellow" key={j}>　{v.model} {v.abstain?'弃权':'反对'} · {v.reason}</span>)}
       </p>)}
     </details>

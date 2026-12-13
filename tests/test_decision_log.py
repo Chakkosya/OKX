@@ -2,6 +2,7 @@ import asyncio
 import json
 import sys
 from contextlib import asynccontextmanager
+from datetime import datetime
 from decimal import Decimal
 from threading import Event
 from time import monotonic, sleep
@@ -253,5 +254,6 @@ def test_scheduled_scan_failure_keeps_duration_and_location(trader):
     response = trader.get("/api/ai/logs?kind=errors")
     row = response.json()["items"][0]
     assert row["source"] == "automatic" and row["model_called"] is False
+    assert (datetime.fromisoformat(row["completed_at"]) - datetime.fromisoformat(row["created_at"])).total_seconds() >= 22
     assert row["latency_ms"] >= 22000 and "private-upstream-body" not in response.text
     assert "test_scheduled_scan_failure_keeps_duration_and_location:" in row["failure_at"]

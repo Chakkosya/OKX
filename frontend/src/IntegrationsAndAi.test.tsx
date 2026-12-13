@@ -3,6 +3,7 @@ import { act, cleanup, render, screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { afterEach, expect, it, vi } from 'vitest'
 import { Dashboard } from './Dashboard'
+import { logTime } from './time'
 import type { Api } from './api'
 
 const instrument = 'SOL-USDT-SWAP'
@@ -289,13 +290,33 @@ it('saves confidence as a fraction, model-specific effort levels and custom stra
     backup:{reasoning_effort:'low'},voters:[{reasoning_effort:'medium'}]})
 })
 
+it('renders instants once in Shanghai and keeps the current clock separate from old decisions', async () => {
+  const utc = '2026-12-12T23:43:51Z'
+  const epoch = Date.parse(utc)
+  for (const stamp of [utc,utc.slice(0,-1),'2026-12-13T07:43:51+08:00',epoch,epoch/1000,String(epoch)]) {
+    expect(logTime(stamp)).toBe('2026/12/13 07:43:51')
+  }
+  expect(logTime('2026-12-12T15:43:51Z')).toBe('2026/12/12 23:43:51')
+  expect(logTime('2026/12/12 23:43:51')).toBe('2026/12/12 23:43:51')
+  vi.useFakeTimers()
+  setup({'/ai/monitor':{server_time:epoch/1000},
+    '/ai/history':[{created_at:'2026-12-12T15:43:51Z',completed_at:'2026-12-12T15:44:21Z',
+      action:'hold',analysis:{},summary:'等待行情',votes:[],tools:[]}]})
+  await act(async()=>{})
+  expect(screen.getByText('2026/12/13 07:43:51')).toBeVisible()
+  expect(screen.getByText('评估完成 2026/12/12 23:44:21')).toBeVisible()
+  expect(screen.getByText('评估开始 2026/12/12 23:43:51')).toBeVisible()
+  await act(()=>vi.advanceTimersByTimeAsync(1000))
+  expect(screen.getByText('2026/12/13 07:43:52')).toBeVisible()
+})
+
 it('opens automatic logs and shows score gaps, news, execution and actual result',async () => {
   const record = {audit_id:'abc',created_at:'2026-12-12T16:19:37Z',summary:'条件未满足',action:'hold',source:'automatic',
     format_retry:{turn:5,model:'primary',issues:'analysis.key_levels 应为文本'},
     model_called:true,analysis:{},votes:[],tools:[],evidence:{market_diagnosis:'BTC 4H 缺最新收盘 K 线',candidate_comparison:{SOL:'距门槛差 4 个百分点'},
     news:[{title:'订单簿异常',source:'市场',published_at:new Date().toISOString()}],remaining_blocks:[],degraded:[]}}
   const closed = {...record,audit_id:'def',summary:'趋势延续',action:'create_trade_plan',
-    events:[{at:Date.parse('2026-12-12T16:28:00Z') / 1000,detail:'第一档止盈成交 5 张'}],trade:{instrument,direction:'long',strategy_type:'trend_pullback',closed_at:27,entry_price:'100',exit_price:'120',
+    events:[{at:Date.parse('2026-12-12T16:28:00Z') / 1000,detail:'第一档止盈成交 5 张'}],trade:{instrument,direction:'long',strategy_type:'trend_pullback',closed_at:Date.parse('2026-12-12T23:43:51Z')/1000,entry_price:'100',exit_price:'120',
     exit_reason:'take_profit_final',net_pnl_usdt:'50',stress:{expected_value_usdt:'18'}}}
   const {user} = setup({'/ai/logs?kind=all&q=&offset=0':{items:[record],total:1},
     '/ai/logs?kind=closed&q=&offset=0':{items:[closed],total:1}})
@@ -308,6 +329,7 @@ it('opens automatic logs and shows score gaps, news, execution and actual result
   expect(screen.getByText('订单簿异常')).toBeVisible()
   await user.click(screen.getByText('已平仓复盘'))
   await user.click(await screen.findByText('趋势延续'))
+  expect(screen.getByText(/平仓 2026\/12\/13 07:43:51/)).toBeVisible()
   expect(screen.getByText('2026/12/13 00:28:00')).toBeVisible()
   expect(screen.getByText(/第一档止盈成交/)).toBeVisible()
   expect(screen.getByText(/实际净损益/)).toBeVisible()
