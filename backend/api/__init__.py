@@ -457,6 +457,11 @@ class ModalCheck(BaseModel):
     app: str = Field(pattern="^[a-zA-Z0-9_-]{1,64}$")
 
 
+@protected.post("/integrations/modal/deploy")
+async def deploy_modal(body: ModalCheck, request: Request):
+    return request.app.state.modal_login.deploy(body.app)
+
+
 @protected.post("/integrations/modal/test")
 async def test_modal(body: ModalCheck, store: IntegrationStore = Depends(integration_store)):
     try:

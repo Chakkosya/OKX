@@ -65,7 +65,7 @@ def create_app(settings: Settings | None = None, dist_dir: Path | None = None) -
                 ai_trader.task.cancel()
                 with suppress(asyncio.CancelledError):
                     await ai_trader.task
-            await application.state.modal_login.cancel()
+            await application.state.modal_login.cancel(shutdown=True)
             await agy_login.close()
             await service.exchange.close()
 

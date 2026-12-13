@@ -46,6 +46,7 @@ NEW_PROTECTED = [
     ("POST", "/api/integrations/modal/disconnect"),
     ("POST", "/api/integrations/modal/token"),
     ("POST", "/api/integrations/modal/test"),
+    ("POST", "/api/integrations/modal/deploy"),
     ("POST", "/api/control/pause"),
     ("POST", "/api/control/exit/SOL-USDT-SWAP"),
     ("GET", "/api/control/status"),

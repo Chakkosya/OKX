@@ -113,7 +113,7 @@ export interface OkxSlotView {
 
 export interface ModalLoginView {
   state:string; installed:boolean; logged_in:boolean; external:boolean; workspace:string
-  running:boolean; auth_url:string; code:string; message:string
+  running:boolean; auth_url:string; code:string; message:string; deployment_app?:string
 }
 
 export type Profile = 'steady'|'balanced'|'active'

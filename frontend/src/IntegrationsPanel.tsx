@@ -522,7 +522,7 @@ export function IntegrationsPanel({ api, onRefresh, onDirtyChange }: {
             <h3>Modal 云端计算</h3>
             <label className="intel-check"><input type="checkbox" checked={modalEnabled} onChange={e => setModalEnabled(e.target.checked)}/>
               优先云端压测与回放，超时回退本地</label>
-            <label>Modal 应用端点<input required value={modalApp} onChange={e => setModalApp(e.target.value)}/></label>
+            <label>Modal 应用名称<input required value={modalApp} onChange={e => setModalApp(e.target.value)}/></label>
             <label>月度函数运行预算估算（USD）<input required type="number" min="0.001" step="any" value={budget} onChange={e => setBudget(e.target.value)}/></label>
             <small>达到估算预算后自动转本地，不含云端巡检、存储和容器空闲费用。</small>
             <small>在顶部登录 Modal 并检查应用后开启。止损始终在本地与交易所执行。</small>

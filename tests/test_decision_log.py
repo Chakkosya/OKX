@@ -11,7 +11,7 @@ import httpx
 import pytest
 
 from backend.integrations.store import IntegrationStore
-from backend.plan_simulator import remote_map
+from backend.plan_simulator import batch, remote_map
 from plan_cases import SOL
 from test_integrations_and_ai import configure
 from test_plan_engine import quote
@@ -152,9 +152,12 @@ def test_browser_modal_login_and_remote_credentials(trader, settings, monkeypatc
     def named(app,name,**kwargs):
         assert kwargs["client"] is client
         return SimpleNamespace(map=lambda jobs:jobs, hydrate=lambda:None)
-    sdk = SimpleNamespace(Client=SimpleNamespace(anonymous=SimpleNamespace(aio=connection),
+    sdk = SimpleNamespace(App=SimpleNamespace(lookup=lambda app, client: None),
+        Client=SimpleNamespace(anonymous=SimpleNamespace(aio=connection),
         verify=SimpleNamespace(aio=verify),from_credentials=credentials),Function=SimpleNamespace(from_name=named))
     monkeypatch.setitem(sys.modules,"modal",sdk)
+    monkeypatch.setitem(sys.modules,"modal.exception",SimpleNamespace(
+        AuthError=ValueError, NotFoundError=LookupError, PermissionDeniedError=PermissionError))
     monkeypatch.setitem(sys.modules,"modal.config",SimpleNamespace(config={"server_url":"test"}))
     monkeypatch.setitem(sys.modules,"modal.token_flow",SimpleNamespace(TokenFlow=lambda c:flow))
     monkeypatch.setattr("backend.integrations.modal_login.importlib.util.find_spec",lambda name:True)
@@ -172,6 +175,73 @@ def test_browser_modal_login_and_remote_credentials(trader, settings, monkeypatc
     assert remote_map("demo","replay_trade_plan_history",[1],IntegrationStore(settings).modal_credentials()) == [1]
     assert not trader.post(root+"disconnect").json()["logged_in"]
     assert trader.post(root+"token",json={"token_id":"ak-id","token_secret":secret}).json()["logged_in"]
+
+
+def test_modal_missing_app_deploys_only_on_request_and_rechecks_both_functions(trader, monkeypatch):
+    root = "/api/integrations/modal/"
+    body = {"app": "okx-market-intel"}
+    store = trader.app.state.integrations
+    store.state.modal_token_id, store.state.modal_token_secret = "id", "test-secret"
+    calls = []
+    started, finish = Event(), Event()
+    connection = SimpleNamespace(close=lambda: None)
+
+    def lookup(name, *, client):
+        assert name == body["app"] and client is connection
+        if not calls:
+            raise LookupError()
+
+    def deploy(*, name, client):
+        assert name == body["app"] and client is connection
+        calls.append("deploy")
+        started.set()
+        finish.wait(3)
+
+    def function(app, name, *, client):
+        assert app == body["app"] and client is connection
+        def hydrate():
+            calls.append(name)
+            if name == "replay_trade_plan_history" and calls.count(name) > 1:
+                raise LookupError()
+        return SimpleNamespace(hydrate=hydrate)
+
+    sdk = SimpleNamespace(App=SimpleNamespace(lookup=lookup), Function=SimpleNamespace(from_name=function),
+                          Client=SimpleNamespace(from_credentials=lambda *pair: connection))
+    monkeypatch.setitem(sys.modules, "modal", sdk)
+    monkeypatch.setitem(sys.modules, "modal.config", SimpleNamespace(config={"environment": "main"}))
+    monkeypatch.setitem(sys.modules, "modal.exception", SimpleNamespace(
+        AuthError=ValueError, NotFoundError=LookupError, PermissionDeniedError=PermissionError))
+    monkeypatch.setitem(sys.modules, "intel.modal_app", SimpleNamespace(compute_app=SimpleNamespace(deploy=deploy)))
+    monkeypatch.setattr("backend.integrations.modal_login.importlib.util.find_spec", lambda name: True)
+
+    result = trader.post(root+"test", json=body).json()
+    assert result["reason"] == "app_not_found" and result["environment"] == "main" and not calls
+    assert trader.post(root+"deploy", json=body).json()["state"] == "deploying"
+    assert started.wait(2)
+    assert trader.post(root+"deploy", json=body).status_code == 409
+    assert trader.post(root+"disconnect").status_code == 409
+    finish.set()
+    limit = monotonic() + 3
+    while monotonic() < limit and trader.get(root+"status").json()["running"]:
+        sleep(.03)
+    status = trader.get(root+"status")
+    assert status.json()["state"] == "deployed" and "test-secret" not in status.text
+    assert calls == ["deploy", "simulate_trade_plan_batch", "replay_trade_plan_history"]
+    assert not store.state.modal_enabled
+
+    result = trader.post(root+"test", json=body).json()
+    assert result["reason"] == "missing_functions" and result["missing"] == ["replay_trade_plan_history"]
+    from backend.integrations.modal_login import check_modal_app
+    assert not check_modal_app(store, body["app"], deploy=True)["ok"]
+    assert calls.count("deploy") == 1
+
+
+def test_modal_without_history_uses_local_frames(monkeypatch):
+    monkeypatch.setattr("backend.plan_simulator.remote_map", lambda *args: [{"history_missing": True}])
+    monkeypatch.setattr("backend.plan_simulator.replay", lambda job, history: {"sample_size": len(history["frames"])})
+    row, = asyncio.run(batch([{}], app="demo", history=lambda: {"frames": [1, 2]}))
+    assert row["engine"] == "local_fallback" and row["sample_size"] == 2
+    assert "本地回放" in row["fallback_reason"]
 
 
 def test_scheduled_scan_failure_keeps_duration_and_location(trader):

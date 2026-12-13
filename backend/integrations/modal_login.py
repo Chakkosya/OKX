@@ -14,7 +14,7 @@ class ModalLogin:
     def __init__(self, store):
         self.store = store
         self.task = None
-        self.url = self.code = self.message = ""
+        self.url = self.code = self.message = self.deployment_app = ""
         self.state = "idle"
 
     def view(self):
@@ -25,7 +25,7 @@ class ModalLogin:
                     logged_in=bool(config.modal_token_id and config.modal_token_secret),
                     external=external, workspace=config.modal_workspace, state=self.state,
                     running=bool(self.task and not self.task.done()), auth_url=self.url,
-                    code=self.code, message=self.message)
+                    code=self.code, message=self.message, deployment_app=self.deployment_app)
 
     async def start(self):
         if not self.view()["installed"]:
@@ -86,13 +86,31 @@ class ModalLogin:
         self.state, self.message = "completed", "Modal Token 验证通过，已加密保存"
         return self.view()
 
-    async def cancel(self):
+    def deploy(self, name):
+        status = self.view()
+        if status["running"]:
+            raise TradingError("正在登录或部署 Modal，请等待完成", 409)
+        if not status["installed"] or not (status["logged_in"] or status["external"]):
+            raise TradingError("请先安装 Modal SDK 并登录工作区", 400)
+        self.deployment_app = name
+        self.state, self.message = "deploying", f"正在部署 {name} 的压测与回放函数，完成后会自动检查"
+        self.task = asyncio.create_task(self._deploy(name))
+        return self.view()
+
+    async def _deploy(self, name):
+        result = await asyncio.to_thread(check_modal_app, self.store, name, deploy=True)
+        self.state = "deployed" if result["ok"] else "deploy_failed"
+        self.message = result["detail"]
+
+    async def cancel(self, *, shutdown=False):
         if self.task and not self.task.done():
+            if self.state == "deploying" and not shutdown:
+                raise TradingError("云端应用正在部署，请等待完成", 409)
             self.task.cancel()
             with suppress(asyncio.CancelledError):
                 await self.task
         self.task = None
-        self.state, self.message = "idle", ""
+        self.state, self.message, self.deployment_app = "idle", "", ""
         return self.view()
 
     async def disconnect(self):
@@ -104,14 +122,44 @@ class ModalLogin:
         return self.view()
 
 
-def check_modal_app(store, name):
+def check_modal_app(store, name, *, deploy=False):
     from backend.plan_simulator import modal_client
 
+    stage = "检查应用"
     try:
         import modal
+        from modal.config import config
+        from modal.exception import AuthError, NotFoundError, PermissionDeniedError
+    except ImportError:
+        return dict(ok=False, detail="请更新容器或使用 uv run --extra modal 启动后端")
+
+    try:
         with modal_client(store.modal_credentials()) as client:
+            try:
+                modal.App.lookup(name, client=client)
+            except NotFoundError:
+                if not deploy:
+                    environment = config.get("environment") or "工作区默认环境"
+                    return dict(ok=False, reason="app_not_found", environment=environment,
+                                detail=f"环境「{environment}」中找不到应用 {name}。请核对工作区、环境和应用名，首次使用可直接部署。")
+                stage = "部署应用"
+                from intel.modal_app import compute_app
+                compute_app.deploy(name=name, client=client)
+
+            stage = "检查函数"
+            missing = []
             for function in ("simulate_trade_plan_batch", "replay_trade_plan_history"):
-                modal.Function.from_name(name, function, client=client).hydrate()
+                try:
+                    modal.Function.from_name(name, function, client=client).hydrate()
+                except NotFoundError:
+                    missing.append(function)
+            if missing:
+                return dict(ok=False, reason="missing_functions", missing=missing,
+                            detail=f"已找到 {name}，缺少函数 {'、'.join(missing)}。请更新原应用，或换一个未使用的应用名部署。")
+    except AuthError:
+        return dict(ok=False, detail="Modal 凭证不可用，请重新登录")
+    except PermissionDeniedError:
+        return dict(ok=False, detail=f"当前凭证没有权限{stage}，请核对 Modal 工作区权限")
     except Exception as exc:
-        return dict(ok=False, detail=f"未能连接 {name}（{type(exc).__name__}），请核对登录工作区、应用名和部署状态")
+        return dict(ok=False, detail=f"Modal {stage}失败（{type(exc).__name__}），请检查服务端网络和 Modal 控制台")
     return dict(ok=True, detail=f"{name} 压测与回放函数可用")

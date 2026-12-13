@@ -32,7 +32,7 @@ npm.cmd run dev
 打开「接入与风控设置」，顶部的「账号登录」提供两个独立入口。Docker 镜像内置 [Antigravity CLI](https://antigravity.google/docs/cli/getting-started) 和 Modal SDK。
 
 - **登录 AGY**　点击「登录 AGY」后打开 Google 授权页，完成授权，将返回的授权码填入控制台。登录信息由 CLI 保存在数据卷的 `agy-home` 目录。选用 AGY 时模型名留空可使用默认模型。源码启动会自动查找 PATH 和本机常用安装目录。
-- **登录 Modal**　点击「登录 Modal」，打开授权页并按提示确认工作区，或在「使用 Modal Token 登录」填入 Token ID 与 Secret。验证成功后凭证会加密保存。已部署应用的用户点击「检查云端应用」，确认压测和回放函数可用再启用云端计算。首次部署见下方说明。[Modal 授权说明](https://modal.com/docs/reference/cli/token)
+- **登录 Modal**　点击「登录 Modal」，打开授权页并按提示确认工作区，或在「使用 Modal Token 登录」填入 Token ID 与 Secret。验证成功后凭证会加密保存。点击「检查云端应用」确认压测和回放函数是否可用。找不到应用时，核对工作区、环境和应用名，再点「部署云端计算」。部署完成会自动复查。勾选「优先云端压测与回放」并保存 AI 配置后生效。[Modal 授权说明](https://modal.com/docs/reference/cli/token)
 - **思维强度**　主模型、备用模型和各评审可以单独设置。选择「模型默认」时不传强度参数。AGY 使用 `--effort`，[OpenAI](https://developers.openai.com/api/docs/guides/reasoning) 按端点传递对应参数。[Gemini](https://ai.google.dev/gemini-api/docs/thinking) 2.5 的低、中、高分别使用 1,024、4,096、8,192 个思考 token 预算，后续系列使用思考等级。可用档位由具体模型决定。
 - **选币偏好**　最低置信度默认 62%，保存后在当前本地快照上重新筛选。可在「策略提示词」编辑选币、风险倾向和持仓复评要求，点「保存 AI 配置」生效。工具协议、交易授权与硬性风控独立执行。使用外部情报源时，在该服务的情报页调整门槛。
 
@@ -195,7 +195,11 @@ OKX 模拟盘和实盘可直接测试草稿。留空字段沿用同一通道的�
 
 ### Modal 买前计算
 
-本地交易后端启用 Modal 时使用 `uv run --extra modal python -m backend.main`，在设置页启用云端计算，应用名默认为 `okx-market-intel`。优先使用控制台保存的工作区凭证，未保存时读取 SDK 运行环境中的授权。历史回放读取云端 Volume 的 `market_history`。
+本地交易后端启用 Modal 时使用 `uv run --extra modal python -m backend.main`，在设置页启用云端计算，应用名默认为 `okx-market-intel`。优先使用控制台保存的工作区凭证，未保存时读取 SDK 运行环境中的授权。应用名称请填写部署名。部署和调用使用同一个 SDK 环境，指定环境可在后端设置 `MODAL_ENVIRONMENT`。
+
+控制台的「部署云端计算」仅向当前工作区上传 `backend` 和 `intel` 的 Python 源码，部署压测和历史回放函数，使用 `okx-market-intel-data` 存储卷。已有同名应用会保留。检查提示缺少函数时，可用原部署流程更新应用，或在「Modal 应用名称」填写新名称后重新检查和部署。
+
+历史回放读取云端 Volume 的 `market_history`。仅部署计算函数时没有公开网页或定时巡检，卷内尚无行情记录时自动使用本地历史回放。需要持续积累云端行情时，按上节部署完整情报应用。
 
 单剧本压测拆成 4 批，共 4,000 条路径。网格按参数组合并行。仅使用 CPU，`min_containers=0`、`scaledown_window=120`。云端调用不可用或超时后降级本地，单剧本计算 600 条路径。本地 `modal_usage.json` 按 UTC 月累计成功返回的函数运行时间，以每个工作进程 1 CPU 和 1 GiB 内存估算。达到预算的 80% 时提醒，达到预算后，新任务转为本地计算。止损、减仓与停机始终由交易后端和交易所执行。
 

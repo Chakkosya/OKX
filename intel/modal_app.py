@@ -23,7 +23,7 @@ except ModuleNotFoundError as error:
         raise
     modal = None
 
-app = None
+app = compute_app = None
 
 if modal is not None:
     spec = MODAL_DEPLOY_SPEC
@@ -32,29 +32,32 @@ if modal is not None:
     image = modal.Image.debian_slim(python_version=spec["python_version"]).pip_install(
         "fastapi>=0.115,<1", "httpx>=0.28,<1", "pydantic>=2.8,<3", "pydantic-settings>=2.8,<3", "uvicorn>=0.34,<1",
     ).add_local_python_source("intel", "backend")
-    dist = Path(__file__).resolve().parents[1] / "frontend" / "dist"
-    if (dist / "intel.html").is_file():
-        image = image.add_local_dir(dist, remote_path="/root/frontend/dist")
     scale = {"image": image, "min_containers": spec["min_containers"], "scaledown_window": spec["scaledown_window"]}
+    compute_app = modal.App()
 
-    @app.function(**scale)
-    def run_backtest_window(window: dict) -> dict:
-        return evaluate_window(window)
-
-    @app.function(**scale, cpu=1, memory=1024, timeout=40)
+    @compute_app.function(**scale, cpu=1, memory=1024, timeout=40)
     def simulate_trade_plan_batch(job: dict) -> dict:
         from backend.plan_simulator import simulate
         started = perf_counter()
         result = simulate(job, paths=1000 if "shard" in job else 4000)
         return dict(result, engine="modal", cpu_seconds=perf_counter() - started)
 
-    @app.function(**scale, cpu=1, memory=1024, timeout=40, volumes={spec["volume_path"]: volume})
+    @compute_app.function(**scale, cpu=1, memory=1024, timeout=40, volumes={spec["volume_path"]: volume})
     def replay_trade_plan_history(job: dict) -> dict:
         from backend.plan_simulator import replay
         started = perf_counter()
         history = IntelStore(spec["volume_path"], reload=volume.reload).read("market_history", {})
-        result = replay(job, history)
+        result = replay(job, history) if history.get("frames") else {"history_missing": True}
         return dict(result, engine="modal", cpu_seconds=perf_counter() - started)
+
+    app.include(compute_app)
+    dist = Path(__file__).resolve().parents[1] / "frontend" / "dist"
+    if (dist / "intel.html").is_file():
+        scale["image"] = image.add_local_dir(dist, remote_path="/root/frontend/dist")
+
+    @app.function(**scale)
+    def run_backtest_window(window: dict) -> dict:
+        return evaluate_window(window)
 
     @app.cls(**scale, max_containers=1, volumes={spec["volume_path"]: volume}, timeout=900)
     @modal.concurrent(max_inputs=16)

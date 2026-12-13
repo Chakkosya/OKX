@@ -241,6 +241,36 @@ it('keeps both account logins visible with an OpenAI primary and exposes their a
   expect(calls.map(c=>c[0])).toEqual(['/integrations/ai/agy-login/start','/integrations/modal/login'])
 })
 
+it('offers a confirmed Modal deployment for a missing app and keeps existing apps intact', async () => {
+  const status = {installed:true,logged_in:true,workspace:'lab',state:'idle'}
+  const {user,calls,db} = setup({
+    '/integrations/modal/status':status,
+    '/integrations/modal/test':{ok:false,reason:'app_not_found',environment:'main',detail:'找不到应用'},
+    '/integrations/modal/deploy':{...status,state:'deploying',running:true,message:'正在部署'},
+  })
+  await user.click(screen.getByText('接入与风控设置'))
+  await screen.findByText('已登录 lab')
+  expect(screen.queryByText('部署云端计算')).toBeNull()
+  const check = screen.getByText('检查云端应用')
+  await user.click(check)
+  const confirm = vi.spyOn(window,'confirm').mockReturnValueOnce(false).mockReturnValueOnce(true)
+  await user.click(await screen.findByText('部署云端计算'))
+  expect(calls).toEqual([['/integrations/modal/test',{app:'okx-market-intel'}]])
+  expect(confirm).toHaveBeenCalledWith(expect.stringContaining('lab 的「main」'))
+  db['/integrations/modal/status'] = {...status,state:'deployed',deployment_app:'okx-market-intel',message:'压测与回放函数可用'}
+  await user.click(screen.getByText('部署云端计算'))
+  expect(calls[1]).toEqual(['/integrations/modal/deploy',{app:'okx-market-intel'}])
+  expect(await screen.findByText('部署中…')).toBeDisabled()
+  expect(screen.getByText('断开 Modal')).toBeDisabled()
+  expect(await screen.findByText('压测与回放函数可用',{}, {timeout:3500})).toBeVisible()
+  await user.type(screen.getByLabelText('Modal 应用名称'),'-other')
+  expect(screen.queryByText('压测与回放函数可用')).toBeNull()
+  db['/integrations/modal/test'] = {ok:false,reason:'missing_functions',detail:'缺少回放函数'}
+  await user.click(check)
+  expect(await screen.findByText('缺少回放函数')).toBeVisible()
+  expect(screen.queryByText('部署云端计算')).toBeNull()
+})
+
 it('saves confidence as a fraction, model-specific effort levels and custom strategy text',async () => {
   const {user,calls} = setup()
   await user.click(screen.getByText('接入与风控设置'))

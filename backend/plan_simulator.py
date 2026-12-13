@@ -322,12 +322,17 @@ async def batch(jobs, *, app="", history=None, meter=None):
             if isinstance(exc, TimeoutError):
                 stage = "压测" if history is None else "回放"
                 fallback["fallback_reason"] = f"Modal {stage}超时（8 秒），已转本地计算"
+            elif type(exc).__name__ == "NotFoundError":
+                fallback["fallback_reason"] = f"Modal 未找到 {app} 或 {name}，请在接入设置中检查云端应用"
             if meter:
                 meter.record([], failed=True)
         else:
             if meter:
                 meter.record(rows)
-            return [dict(r, engine="modal") for r in rows]
+            if history is not None and any(row.get("history_missing") for row in rows):
+                fallback["fallback_reason"] = "Modal 尚无历史行情，已转本地回放"
+            else:
+                return [dict(r, engine="modal") for r in rows]
     def local():
         data = history() if callable(history) else history
         return [dict(simulate(j) if history is None else replay(j, data), engine="local_fallback", **fallback) for j in jobs]

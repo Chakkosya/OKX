@@ -17,7 +17,10 @@ export function ProviderAccounts({api,app,onRefresh,onDisconnect}: Props) {
   const [secret,setSecret] = useState('')
   const [working,setWorking] = useState('')
   const [error,setError] = useState('')
-  const [check,setCheck] = useState<{ok:boolean;detail:string}>()
+  const [check,setCheck] = useState<{ok:boolean;detail:string;reason?:string;environment?:string}>()
+  const deploying = modal?.state === 'deploying'
+  const connected = modal?.logged_in || modal?.external
+  const showStatus = !check && (deploying || !modal?.deployment_app || modal.deployment_app === app)
   const session = agy?.session
   const report = (err:Error) => setError(err.message)
 
@@ -58,7 +61,12 @@ export function ProviderAccounts({api,app,onRefresh,onDisconnect}: Props) {
         setAgy(await api('/integrations/ai/agy-status'))
         onRefresh()
       } else if (action === 'test') {
+        setCheck(undefined)
         setCheck(await api('/integrations/modal/test',payload('POST',{app})))
+      } else if (action === 'deploy') {
+        if (!window.confirm(`向 Modal 工作区 ${modal?.workspace || '（当前凭证）'} 的「${check?.environment || '默认环境'}」部署 ${app}？\n将上传项目的 backend 和 intel Python 源码，创建压测和回放函数并使用云端存储。计算和存储可能产生费用。`)) return
+        setModal(await api('/integrations/modal/deploy',payload('POST',{app})))
+        setCheck(undefined)
       } else {
         setCheck(undefined)
         setModal(await api('/integrations/modal/'+action,payload('POST',action === 'token' ?
@@ -94,23 +102,29 @@ export function ProviderAccounts({api,app,onRefresh,onDisconnect}: Props) {
       <div className="inset">
         <div className="section-head"><h3>Modal · 云端计算</h3>
           <span className={modal?.logged_in?'green':'muted'}>{!modal?'检测中':modal.logged_in?'已登录 '+modal.workspace:modal.external?'使用外部凭证':modal.installed?'未登录':'未检测到 SDK'}</span></div>
-        <p>登录后检查已部署的应用，再开启云端压测。当前应用 {app}</p>
+        <p>当前应用 <strong>{app}</strong>。登录后检查压测与回放函数，首次使用可在此部署。</p>
         <div className="risk-actions">
-          {modal?.running ? <button disabled={!!working} onClick={()=>run('cancel')}>取消 Modal 登录</button> :
+          {deploying ? <button disabled>部署中…</button> :
+            modal?.running ? <button disabled={!!working} onClick={()=>run('cancel')}>取消 Modal 登录</button> :
             <button className="primary" disabled={!!working || !modal?.installed} onClick={()=>run('login')}>
               {working==='login'?'正在获取链接…':modal?.logged_in?'重新登录 Modal':'登录 Modal'}</button>}
-          <button disabled={!!working || !modal?.installed} onClick={()=>run('test')}>{working==='test'?'检查中…':'检查云端应用'}</button>
-          {modal?.logged_in && <button disabled={!!working} onClick={()=>run('disconnect')}>断开 Modal</button>}
+          <button disabled={!!working || !modal?.installed || !connected || modal?.running} onClick={()=>run('test')}>{working==='test'?'检查中…':'检查云端应用'}</button>
+          {modal?.logged_in && <button disabled={!!working || deploying} onClick={()=>run('disconnect')}>断开 Modal</button>}
         </div>
-        {modal?.message && <p role="status">{modal.message}</p>}
+        {showStatus && modal?.message && <p role="status" className={modal.state==='deploy_failed'?'red':modal.state==='deployed'?'green':''}>{modal.message}</p>}
         {modal?.running && modal.auth_url && <p><a className="green" href={modal.auth_url} target="_blank" rel="noreferrer">打开 Modal 授权页 ↗</a>
           {modal.code && <>　在授权页输入 <strong>{modal.code}</strong></>}</p>}
-        {check && <p className={check.ok?'green':'red'}>{check.detail}</p>}
+        {check && <p role="status" className={check.ok?'green':'red'}>{check.detail}</p>}
+        {check?.reason === 'app_not_found' && connected && <>
+          <p>仅部署压测与回放函数，保留已有应用。云端没有历史行情时使用本地回放。</p>
+          <button className="primary" disabled={!!working || modal?.running} onClick={()=>run('deploy')}>部署云端计算</button>
+        </>}
+        {(check?.ok || (showStatus && modal?.state === 'deployed')) && <p>可在下方勾选「优先云端压测与回放」，再保存 AI 配置。</p>}
         <details><summary>使用 Modal Token 登录</summary>
           <form onSubmit={e=>{e.preventDefault();void run('token')}}>
             <label>Token ID<input required autoComplete="off" value={id} onChange={e=>setId(e.target.value)}/></label>
             <label>Token Secret<input type="password" required autoComplete="off" value={secret} onChange={e=>setSecret(e.target.value)}/></label>
-            <button disabled={!!working || !modal?.installed}>验证并保存 Token</button>
+            <button disabled={!!working || !modal?.installed || deploying}>验证并保存 Token</button>
           </form>
         </details>
       </div>
