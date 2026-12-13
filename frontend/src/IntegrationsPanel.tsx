@@ -254,7 +254,7 @@ export function IntegrationsPanel({ api, onRefresh, onDirtyChange }: {
 
   const reserveTimeout = backup ? backup.timeout_seconds ?? 30 : 0
   const voteTimeout = voting ? Math.max(0,...voters.map(v=>v.timeout_seconds ?? 30)) * (reviewMode==='strict'?2:1) : 0
-  const autoBudget = 30 + 5*Math.max(timeoutSeconds,reserveTimeout) + Math.min(timeoutSeconds,reserveTimeout) + 4*toolTimeout + voteTimeout
+  const autoBudget = 30 + 7*Math.max(timeoutSeconds,reserveTimeout) + Math.min(timeoutSeconds,reserveTimeout) + 6*toolTimeout + voteTimeout
   const demoTest = okxTests.demo
   const liveTest = okxTests.live
 
@@ -264,6 +264,14 @@ export function IntegrationsPanel({ api, onRefresh, onDirtyChange }: {
         <span>{feedback.message}</span><button type="button" aria-label="关闭提示" onClick={()=>setFeedback(undefined)}>×</button></div>}
       {dirty && <small className="yellow">有未保存的设置，请在对应区域保存。</small>}
 
+      <LimitsPanel api={api} onRefresh={onRefresh} onDirtyChange={setLimitsDirty} feedback={setFeedback}
+        data={data} onSaved={(view,profileChanged)=>{
+          setData(view)
+          if (profileChanged) {
+            setPrompt(view.strategy_prompt || view.default_strategy_prompt)
+            setThreshold(String(Number((view.confidence_threshold*100).toFixed(4))))
+          }
+        }}/>
       <ProviderAccounts api={api} app={modalApp} onRefresh={onRefresh} onDisconnect={()=>{setModalEnabled(false);setData(prev=>prev && {...prev,modal_enabled:false})}}/>
       <section className="panel" aria-labelledby="okx-integration-title">
         <div className="section-head">
@@ -490,9 +498,9 @@ export function IntegrationsPanel({ api, onRefresh, onDirtyChange }: {
               <button type="button" aria-pressed={voting && reviewMode==='balanced'} onClick={() => {setVoting(true); setReviewMode('balanced')}}>均衡 · 独立评审</button>
               <button type="button" aria-pressed={voting && reviewMode==='strict'} onClick={() => {setVoting(true); setReviewMode('strict')}}>严格 · 交叉审查</button>
             </div>
-            {voting && <small>{reviewMode==='strict' ? '评审 1 负责风险否决，评审 2 提出反方意见。两轮审查，缺席则观望。' : '各评审独立判断，建议配置两个不同模型。'}</small>}
+            {voting && <small>{reviewMode==='strict' ? '评审 1 负责风险否决，评审 2 提出反方意见。两轮审查，缺席则观望。' : '不可用的评审弃权，全部评审缺席则观望。'}</small>}
             <label className="intel-check"><input type="checkbox" checked={voting} onChange={e => setVoting(e.target.checked)}/>
-              启用投票 · 主模型与评审模型合计严格过半才执行</label>
+              启用投票 · 主模型与有效评审合计严格过半才执行</label>
             {voters.map((v,i) => <div className="voter" key={i}>
               <label>评审引擎 {i+1}<select value={v.provider} onChange={e => updateVoter(i,{provider:e.target.value as AiProvider,reasoning_effort:'auto',api_key:'',api_key_masked:'',base_url:'',model:''})}>
                 <option value="openai_compatible">OpenAI 兼容 API</option><option value="gemini_api">Gemini API</option><option value="agy_cli">agy CLI</option>
@@ -521,7 +529,7 @@ export function IntegrationsPanel({ api, onRefresh, onDirtyChange }: {
           </div>
 
           <small>选币上限 {decisionTimeout || autoBudget} 秒 · 持仓复评上限 {decisionTimeout || 30+timeoutSeconds+reserveTimeout+voteTimeout} 秒。
-            {decisionTimeout ? '整轮上限到达时将中止当前步骤。' : '自动预算包含最多五轮模型调用、一次备用切换、压测及回放、并行评审和 30 秒数据准备时间。'}
+            {decisionTimeout ? '整轮上限到达时将中止当前步骤。' : '自动预算包含最多七轮模型调用、一次备用切换、压测及回放、并行评审和 30 秒数据准备时间。'}
             手动刷新行情另计，最长 120 秒。高思维强度可调长各模型单次上限。</small>
           <div className="risk-actions">
             <button className="primary" type="submit" disabled={busy || (voting && voters.length < (reviewMode==='strict'?2:1))}>保存 AI 配置</button>
@@ -531,7 +539,6 @@ export function IntegrationsPanel({ api, onRefresh, onDirtyChange }: {
         </form>
 
       </section>
-      <LimitsPanel api={api} onRefresh={onRefresh} onDirtyChange={setLimitsDirty} feedback={setFeedback}/>
     </div>
   )
 }

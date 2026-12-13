@@ -66,4 +66,69 @@ def snapshot(market, row, daily):
                                                if a.high < b.high > c.high), None)
         data[f"swing_low_{days}d"] = next((str(b.low) for a, b, c in reversed(list(zip(sample, sample[1:], sample[2:])))
                                               if a.low > b.low < c.low), None)
+    data["mtf_alignment"] = mtf_alignment(data["daily"], four)
+    data["change_7d_pct"] = row.get("change_7d_pct")
     return data
+
+
+def mtf_alignment(daily, h4):
+    averages = [daily.get(f"ema{n}") for n in (20, 50, 200)]
+    distance = h4.get("deviation_ema20_pct")
+    if not all(averages) or distance is None:
+        return "range_neutral"
+    fast, medium, slow = map(D, averages)
+    side = 1 if fast > medium > slow else -1 if fast < medium < slow else 0
+    if not side:
+        return "range_neutral"
+    if side * D(daily.get("deviation_ema50_pct") or 0) < 0:
+        return "counter_trend"
+    if side * D(distance) < 0:
+        return "pullback_in_uptrend" if side > 0 else "bounce_in_downtrend"
+    return "aligned_bull" if side > 0 else "aligned_bear"
+
+
+def market_macro_view(technical, fear, btc_change=None):
+    from intel.universe import BTC
+
+    def average(values):
+        sample = [float(x) for x in values if x is not None]
+        return round(mean(sample), 4) if sample else None
+
+    view = {"sample_size": len(technical), "fear_greed_index": fear}
+    for n in (20, 50):
+        distances = [r.get("daily", {}).get(f"deviation_ema{n}_pct") for r in technical.values()]
+        valid = [D(str(x)) for x in distances if x is not None]
+        view[f"ema{n}_count"] = len(valid)
+        view[f"above_ema{n}_pct"] = round(sum(x > 0 for x in valid) * 100 / len(valid), 1) if valid else None
+
+    btc = technical.get(BTC, {}).get("change_7d_pct")
+    if btc is None:
+        btc = btc_change
+    others = average(r.get("change_7d_pct") for s, r in technical.items() if s != BTC)
+    gap = round(btc - others, 2) if btc is not None and others is not None else None
+    breadth = view["above_ema20_pct"]
+    if gap is None:
+        rotation = "等待足够的七日行情"
+    elif (breadth or 0) >= 85 and min(btc, others) >= 7:
+        rotation = "普涨过热，留意获利回吐"
+    elif gap >= 2:
+        rotation = "资金向 BTC 避险集中"
+    elif gap <= -2 and others > 0:
+        rotation = "资金向非 BTC 标的外溢"
+    else:
+        rotation = "BTC 与其他币种暂未出现明显的强弱分化"
+    rates = [float(r["funding_rate_pct"]) for r in technical.values() if r.get("funding_rate_pct") is not None]
+    oi = average(r.get("oi_change_24h_pct") for r in technical.values())
+    avg, low, high = average(rates), min(rates, default=None), max(rates, default=None)
+    if fear is not None and fear <= 20 and (oi or 0) <= -5:
+        level, warning = "capitulation", "恐慌抛售、持仓量收缩，等价格企稳"
+    elif ((avg or 0) >= .03 or (high or 0) >= .08) and ((oi or 0) >= 5 or fear is not None and fear >= 75):
+        level, warning = "crowded_long", "多头拥挤，宁可踏空不追高"
+    elif ((avg or 0) <= -.03 or (low or 0) <= -.08) and ((oi or 0) >= 5 or fear is not None and fear <= 25):
+        level, warning = "crowded_short", "空头拥挤，留意快速反弹"
+    else:
+        level = "normal"
+        warning = "暂无明显拥挤信号" if rates and oi is not None else "衍生品数据不足，暂难判断拥挤程度"
+    return dict(view, btc_7d_pct=btc, non_btc_7d_pct=others, btc_minus_others_pct=gap, rotation_zh=rotation,
+                avg_funding_rate_pct=avg, min_funding_rate_pct=low, max_funding_rate_pct=high,
+                avg_oi_change_24h_pct=oi, crowding_level=level, crowding_warning_zh=warning)

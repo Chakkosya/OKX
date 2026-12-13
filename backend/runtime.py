@@ -2,12 +2,14 @@ import asyncio
 import json
 import logging
 import time
+from datetime import datetime
 from decimal import Decimal as D
 
 import httpx
 import websockets
 
 from backend.okx.models import TradingError
+from intel.data_pipeline import DataPipeline
 from intel.notifications import send_notifications
 from intel.universe import BTC
 
@@ -18,6 +20,8 @@ class Runtime:
     def __init__(self, trading, intel, trader):
         self.t, self.intel, self.trader = trading, intel, trader
         self.messages = asyncio.Queue()
+        self.lessons = asyncio.Queue()
+        self.watches = asyncio.Queue()
         self.last_alert = {}
         self.offline_since = time.monotonic()
         self.fallback = False
@@ -32,6 +36,76 @@ class Runtime:
         if now - self.last_alert.get(text, -60) >= 60:
             self.last_alert[text] = now
             self.messages.put_nowait((event, text))
+
+    async def review_trades(self):
+        memory = self.trader.memory
+        for mode, ledger in self.t.engine.journal.data.items():
+            book = memory.book(mode)
+            old = {c["id"]: c for c in book["cases"]}
+            for row in ledger["trades"][-300:]:
+                if not row.get("max_risk_usdt") or row.get("net_pnl_usdt") is None:
+                    continue
+                case = old.get(row["plan_id"])
+                if (not case and row["closed_at"] >= book["last_batch"] or
+                        case and case["stop_reversal"] != bool(row.get("stop_reversal"))):
+                    self.lessons.put_nowait((mode, row["plan_id"], dict(row)))
+        while True:
+            mode, plan_id, row = await self.lessons.get()
+            try:
+                lesson = await self.trader.trade_lesson(row, mode)
+                async with self.t.lock:
+                    journal = self.t.engine.journal
+                    trade = next((r for r in journal.data[mode]["trades"] if r["plan_id"] == plan_id), None)
+                    if trade and trade.get("stop_reversal") == row.get("stop_reversal") and lesson["source"] == "ai":
+                        trade["lesson"] = lesson
+                        journal.save()
+                        self.t.changed()
+            except Exception as exc:
+                log.warning("Trade attribution failed: %s", type(exc).__name__)
+
+    async def watch_decisions(self):
+        for row in reversed(self.trader._audit):
+            if row.get("watch") and row["watch"]["decision_at"] >= time.time() - 72 * 3600:
+                self.watches.put_nowait((row["mode"], row["watch"]))
+        while True:
+            mode, watch = await self.watches.get()
+            try:
+                await self.trader.memory.track(mode, [watch])
+            except Exception as exc:
+                log.warning("Watch persistence failed: %s", type(exc).__name__)
+
+    async def verify_observations(self):
+        memory = self.trader.memory
+        while True:
+            try:
+                news = self.t.raw.get("market_news", [])
+                if news:
+                    await memory.track(self.t.mode, news=[n for n in news if
+                                       datetime.fromisoformat(n["published_at"]).timestamp() > time.time() - 86400])
+                for mode, book in memory.data.items():
+                    if book["pending"]:
+                        async with self.intel._http() as http:
+                            calibration = self.t.engine.journal.calibration(book["cases"], mode)
+                            await memory.verify(mode, DataPipeline(http), time.time(), calibration)
+            except Exception as exc:
+                log.warning("Market verification failed: %s", type(exc).__name__)
+            await asyncio.sleep(300)
+
+    async def consolidate_memory(self):
+        memory = self.trader.memory
+        while True:
+            await memory.ready.wait()
+            memory.ready.clear()
+            for mode in memory.data.keys() | memory.requested:
+                manual = mode in memory.requested
+                memory.requested.discard(mode)
+                memory.running_mode = mode
+                try:
+                    await memory.consolidate(mode, manual=manual)
+                except Exception as exc:
+                    log.warning("Memory consolidation failed: %s", type(exc).__name__)
+                finally:
+                    memory.running_mode = None
 
     async def notify(self):
         while True:
@@ -338,5 +412,6 @@ class Runtime:
 
     async def run(self):
         async with asyncio.TaskGroup() as group:
-            for job in (self.stream, self.notify, self.scan, self.trading_loop, self.decisions):
+            for job in (self.stream, self.notify, self.review_trades, self.scan, self.trading_loop, self.decisions,
+                        self.watch_decisions, self.verify_observations, self.consolidate_memory):
                 group.create_task(self.supervise(job))

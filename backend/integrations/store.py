@@ -185,10 +185,28 @@ class IntegrationState:
     modal_token_secret: str = ""
     modal_workspace: str = ""
     strategy_prompt: str = ""
+    trading_profile: str = "balanced"
     modal_enabled: bool = False
     modal_app: str = "okx-market-intel"
     ai: AiConfig = field(default_factory=AiConfig)
     ai_risk_gate_enabled: bool | None = None
+
+
+def trading_profile(name):
+    steady, active = name == "steady", name == "active"
+    return dict(
+        limits=dict(max_leverage_major=2 if steady else 3, max_leverage_alt=2,
+                    max_risk_pct_equity=.5 if steady else 1, max_portfolio_risk_pct=2 if steady else 4,
+                    profit_lock_trigger_pct=2 if steady else 0, min_net_rr=1.5 if steady else 1.3 if active else 1.4,
+                    max_hit_sl_prob=.75 if active else .70, require_positive_ev=not active),
+        intel=dict(majors_only=steady, min_confidence_threshold=.52 if active else .58,
+                   ai_fallback_top_k=3 if active else 2),
+        strategy_prompt={
+            "steady": "专注主流龙头，顺日线趋势等 4H 回踩企稳。市场广度转弱或交易拥挤时避免追涨杀跌。",
+            "balanced": "结合市场广度、资金轮动和多周期方向比较流动性与相对强弱。优先顺势回踩或有量价确认的突破。",
+            "active": "主动寻找强势突破、区间波段和企稳反弹。负期望也要交代代价与证据，避免在极端拥挤时追价。",
+        }[name],
+    )
 
 
 class IntegrationStore:
@@ -291,6 +309,7 @@ class IntegrationStore:
             decision_timeout_seconds=raw.get("decision_timeout_seconds", 0),
             tool_timeout_seconds=raw.get("tool_timeout_seconds", 60),
             strategy_prompt=raw.get("strategy_prompt", ""),
+            trading_profile=raw.get("trading_profile", "balanced"),
             voters=[AiConfig(**{**row, "api_key": self._decrypt_optional(row.get("api_key"))})
                     for row in raw.get("voters", [])],
             backup=AiConfig(**{**raw["backup"], "api_key": self._decrypt_optional(raw["backup"].get("api_key"))})
@@ -453,7 +472,7 @@ class IntegrationStore:
     def options(self):
         return {k: getattr(self.state, k) for k in ("voting", "auto_wake", "modal_enabled", "modal_app", "review_mode",
                                                    "decision_timeout_seconds", "tool_timeout_seconds",
-                                                   "modal_budget_usd", "strategy_prompt")}
+                                                   "modal_budget_usd", "strategy_prompt", "trading_profile")}
 
     def update_ai(
         self,

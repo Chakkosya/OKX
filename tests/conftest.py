@@ -21,7 +21,8 @@ def settings(tmp_path):
 
 
 @pytest.fixture
-def client(settings):
+def client(settings, monkeypatch):
+    monkeypatch.setattr('backend.integrations.store.resolve_agy_binary', lambda path: None)
     with TestClient(create_app(settings)) as test_client:
         yield test_client
 

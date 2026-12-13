@@ -1,0 +1,223 @@
+import asyncio
+import csv
+import io
+import json
+import time
+from dataclasses import asdict
+from decimal import Decimal as D
+from threading import Event
+
+import pytest
+
+from backend.integrations.ai_trader import simulation_for
+from backend.integrations.store import IntegrationStore
+from backend.plan_simulator import simulate
+from backend.risk import Limits, RiskManager, RiskViolation, TradePlan, stress_ok
+from conftest import KEY, PASSPHRASE, SECRET
+from intel.config import utc_iso
+from plan_cases import ETH, FEATURE, SOL, STRESS, intel, plan, rules
+from test_integrations_and_ai import configure
+from test_plan_engine import arm, quote
+from test_plan_risk import preview
+
+
+@pytest.mark.parametrize("strategy", ["left_rebound", "range_swing"])
+def test_neutral_drift_keeps_raw_comparison_and_tail(strategy):
+    job = {**plan(), **FEATURE, "returns_4h": ["-.03", ".01", "-.01"] * 14, "holding_hours": 24,
+           "tp1": "110", "tp2": "120", "rules": asdict(rules(SOL))}
+    raw = simulate(job, paths=100)
+    adapted = simulate(dict(job, strategy_type=strategy), paths=100)
+    assert adapted["raw_ev_usdt"] == raw["expected_value_usdt"]
+    assert D(adapted["expected_value_usdt"]) > D(adapted["raw_ev_usdt"])
+    assert adapted["tail_liquidation_prob"] >= raw["tail_liquidation_prob"]
+    single = simulate(dict(job, strategy_type=strategy, single_exit_fallback=True), paths=100)
+    assert not single["tp1_prob"] and single["funding_events"] > 0
+
+
+def test_profile_switch_keeps_hard_limits_and_persists(trader, settings):
+    assert trader.get("/api/integrations").json()["confidence_threshold"] == .58
+    for name, rr, k, major, pct in (("steady", 1.5, 2, 2, .5), ("active", 1.3, 3, 3, 1), ("balanced", 1.4, 2, 3, 1)):
+        response = trader.patch("/api/trading-profile", json=dict(profile=name))
+        assert response.status_code == 200
+        risk, config = response.json()["risk"], response.json()["intel"]
+        assert (risk["max_leverage_major"], float(risk["max_risk_pct_equity"])) == (major, pct)
+        assert config["ai_fallback_top_k"] == k and config["majors_only"] == (name == "steady")
+        assert config["min_confidence_threshold"] == (.52 if name == "active" else .58)
+        assert float(risk["min_net_rr"]) == rr and risk["require_positive_ev"] == (name != "active")
+        state = IntegrationStore(settings).state
+        assert state.trading_profile == name and state.strategy_prompt
+        limits = RiskManager(settings).limits
+        assert not stress_ok(dict(STRESS, tail_liquidation_prob=.01001), limits)
+        assert stress_ok(dict(STRESS, hit_sl_prob=.75, expected_value_usdt=-1), limits) == (name == "active")
+    for invalid in (dict(min_net_rr=1.19), dict(max_hit_sl_prob=.81), dict(max_leverage_major=4)):
+        assert trader.patch("/api/trading-profile", json=dict(profile="active", limits=invalid)).status_code == 422
+    assert trader.get("/api/account").json()["mode"] == "paper"
+    assert Limits().min_net_rr == D("1.5")
+
+
+def test_minimum_contract_shortfall(settings):
+    risk = RiskManager(settings)
+    risk.limits.max_order_notional_usdt = D("9")
+    with pytest.raises(RiskViolation, match="所需保证金.*风险预算缺口"):
+        preview(risk, plan())
+
+
+@pytest.mark.parametrize("third", [False, True])
+def test_correct_compare_then_retry_same_instrument(trader, monkeypatch, third):
+    configure(trader, monkeypatch)
+    ai = trader.app.state.ai_trader
+    ai.store.state.voting = False
+    args = simulation_for(TradePlan(**plan())).model_dump(mode="json")
+    def tool(name, **kwargs):
+        return dict(type="tool_call", tool=name, args=kwargs)
+
+    comparison = tool("compare_candidates", symbols=[SOL, ETH])
+    simulate_ok = tool("simulate_trade_plan", **args)
+    brief = dict(big_picture="大盘企稳", why_this_coin="相对强势", battle_plan="回踩入场",
+                 risk_reward_plain="风险不超过本金的 0.5%", lesson_takeaway="等回踩")
+    analysis = dict(market_diagnosis="趋势", candidate_comparison={SOL:"领涨", ETH:"偏弱"}, bull_case="放量",
+                    bear_case="波动", key_levels="100", tool_verification_summary="通过", plain_brief=brief)
+    replies = [tool("optimize_risk_grid", instrument=SOL, direction="long", entry_zone=[99, 100], target_tp=120),
+               tool("compare_candidates", symbols=[SOL]), comparison,
+               tool("simulate_trade_plan", **dict(args, hard_stop_loss="89")), simulate_ok,
+               simulate_ok if third else dict(type="final_decision", action="create_trade_plan",
+                                              plan=plan(), summary="入场", analysis=analysis)]
+
+    async def answer(*args, **kwargs):
+        return dict(text=json.dumps(replies.pop(0)))
+    monkeypatch.setattr(ai.ai_engine, "complete", answer)
+    record = trader.post("/api/ai/analyze", json={}).json()
+    assert all(step["result"]["correction"] for step in record["tools"][:2])
+    first, second = record["tools"][3:5]
+    assert any(c["name"] == "扣费净盈亏比" and not c["passed"] and "差距" in c["note"] for c in first["result"]["checks"])
+    assert second["result"]["eligible"] and len(record["funnel"]) == 7
+    assert len([s for s in record["tools"] if s["tool"] == "simulate_trade_plan"]) == 2
+    if third:
+        assert "最多两次" in record["diagnostics"]["error_detail"] and record["outcome"] == "downgraded"
+        assert not ai.trading.active
+    else:
+        assert record["outcome"] == "plan_created" and record["analysis"]["plain_brief"] == brief
+        assert record["budget_preview"]["instrument"] == SOL
+
+
+@pytest.mark.parametrize("mode,all_down,passed", [("strict", False, False), ("balanced", False, True),
+                                                  ("balanced", True, False)])
+def test_review_abstentions(trader, monkeypatch, mode, all_down, passed):
+    configure(trader, monkeypatch)
+    trader.patch("/api/integrations/ai", json=dict(review_mode=mode, voters=[
+        dict(provider="gemini_api", model=name) for name in ("slow", "good")]))
+    engine = trader.app.state.ai_engine
+    complete = engine.complete
+    async def answer(config, **kwargs):
+        if config.model == "primary":
+            return await complete(config, **kwargs)
+        if config.model == "slow" or all_down:
+            raise TimeoutError
+        return dict(text='{"approve":true,"reason":"通过"}')
+    monkeypatch.setattr(engine, "complete", answer)
+    record = trader.post("/api/ai/analyze", json={}).json()
+    assert record["outcome"] == ("plan_created" if passed else "vote_rejected")
+    assert bool(record["votes"][1].get("abstain")) == (mode == "balanced")
+    assert ("independent" in record) == (mode == "strict")
+
+
+def test_diagnostics_archive_export_and_stats(trader, monkeypatch):
+    configure(trader, monkeypatch)
+    ai = trader.app.state.ai_trader
+    secrets = [KEY, SECRET, PASSPHRASE, "primary-key-1234", "second-secret-1234", "upstream-xyz"]
+    async def invalid(*args, **kwargs):
+        return {"text": "invalid " + " ".join(secrets[:-1]) + " Bearer upstream-xyz " + "x" * 1000}
+    monkeypatch.setattr(ai.ai_engine, "complete", invalid)
+    record = trader.post("/api/ai/analyze", json={"instruction": KEY}).json()
+    assert record["outcome"] == "downgraded"
+    assert len(record["diagnostics"]["raw_preview"]) == 600
+    assert record["analysis"]["re_evaluate_trigger"]
+    ai._audit.extend(dict(record, created_at=utc_iso(time.time() - 172800), audit_id=str(i)) for i in range(299))
+    trader.post("/api/ai/analyze", json={})
+    assert json.loads(ai.archive_path.read_text("utf8"))["audit_id"] == "298"
+    assert len(json.loads(ai.audit_path.read_text("utf8"))) == 300
+    stats = trader.get("/api/ai/monitor").json()["decision_stats"]
+    assert stats["24h"]["by_outcome"]["downgraded"] == 2
+    assert stats["7d"]["block_reasons"]["异常降级"] == 301
+    rows = trader.get("/api/ai/logs/export?format=json")
+    sheet = trader.get("/api/ai/logs/export?format=csv")
+    assert len(rows.json()) == len(list(csv.DictReader(io.StringIO(sheet.text)))) == 301
+    for secret in secrets:
+        assert secret not in rows.text + sheet.text + ai.audit_path.read_text("utf8") + ai.archive_path.read_text("utf8")
+
+
+def test_news_does_not_force_exit_and_lesson_fallback(trader):
+    t = trader.app.state.trading
+    raw = intel()
+    arm(t, raw)
+    quote(trader, SOL, 100)
+    raw["risk_gate"]["allow_new_entries"] = False
+    raw["black_swan_alerts"]["news_alerts"] = [dict(severity="HIGH")]
+    assert quote(trader, SOL, 101) and t.exchange.stops
+    raw["news_emergency_exit"] = True
+    assert not quote(trader, SOL, 101)
+    row = trader.get("/api/journal").json()["trades"][0]
+    assert row["lesson"]["source"] == "rule" and row["lesson"]["verdict"] == "风控及时止损避险"
+
+
+def test_async_lesson_after_settlement(trader, monkeypatch):
+    raw = configure(trader, monkeypatch, auto=True)
+    t = trader.app.state.trading
+    arm(t, raw)
+    quote(trader, SOL, 100)
+    started, release = Event(), Event()
+    async def lesson(*args, **kwargs):
+        started.set()
+        await asyncio.to_thread(release.wait, 3)
+        return dict(text=json.dumps(dict(verdict="可复制的好交易", why_pnl="达到目标", strategy_takeaway="等确认",
+                                         quadrant="good_win", primary_error="none", ev_gap_driver="目标成交",
+                                         candidate_hypothesis="验证趋势延续")))
+    monkeypatch.setattr(trader.app.state.ai_engine, "complete", lesson)
+    assert not quote(trader, SOL, 120)
+    assert started.wait(1)
+    assert trader.get("/api/journal").json()["trades"][0]["lesson"]["source"] == "rule"
+    release.set()
+    for _ in range(50):
+        row = trader.get("/api/journal").json()["trades"][0]
+        if row["lesson"]["source"] == "ai":
+            break
+        time.sleep(.02)
+    assert row["lesson"]["why_pnl"] == "达到目标"
+
+
+@pytest.mark.parametrize("outcome", ["ai_hold", "no_candidates", "rule_blocked", "stress_rejected"])
+def test_hold_classification_and_trigger(trader, monkeypatch, outcome):
+    raw = configure(trader, monkeypatch)
+    if outcome in ("no_candidates", "rule_blocked"):
+        raw.update(top_candidates=[], risk_gate=dict(allow_new_entries=False, halt_reasons=[
+            "当前没有达到置信度门槛的标的" if outcome == "no_candidates" else "BTC 大盘红灯"]))
+    replies = [dict(type="tool_call", tool="compare_candidates", args=dict(symbols=[SOL, ETH]))]
+    if outcome == "stress_rejected":
+        args = simulation_for(TradePlan(**plan())).model_dump(mode="json")
+        replies.append(dict(type="tool_call", tool="simulate_trade_plan", args=dict(args, hard_stop_loss="89")))
+    analysis = dict(market_diagnosis="震荡", candidate_comparison={SOL: "等待企稳"}, bull_case="反弹",
+                    bear_case="回落", key_levels="100", tool_verification_summary="观望",
+                    re_evaluate_trigger="SOL 收复 100 再看")
+    replies.append(dict(type="final_decision", action="hold", summary="等待突破", analysis=analysis))
+
+    async def answer(*args, **kwargs):
+        return dict(text=json.dumps(replies.pop(0)))
+
+    monkeypatch.setattr(trader.app.state.ai_engine, "complete", answer)
+    record = asyncio.run(trader.app.state.ai_trader.analyze())
+    assert record["outcome"] == outcome and len(record["funnel"]) == 7
+    if outcome in ("ai_hold", "stress_rejected"):
+        assert record["analysis"]["re_evaluate_trigger"] == "SOL 收复 100 再看"
+    else:
+        assert not record["model_called"] and record["analysis"]["re_evaluate_trigger"]
+
+
+def test_schema_error_scrubs_upstream_data(trader, monkeypatch):
+    configure(trader, monkeypatch)
+    async def invalid(*args, **kwargs):
+        return dict(text=json.dumps(dict(type="tool_call", tool="simulate_trade_plan",
+                                         args=dict(instrument=SOL, api_key="draft-upstream", passphrase="private-draft"))))
+    monkeypatch.setattr(trader.app.state.ai_engine, "complete", invalid)
+    response = trader.post("/api/ai/analyze", json={})
+    assert "draft-upstream" not in response.text and "private-draft" not in response.text
+    assert response.json()["diagnostics"]["stage"].endswith("simulate_trade_plan")

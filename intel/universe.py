@@ -5,6 +5,7 @@ from statistics import mean
 from intel.config import IntelConfig
 
 BTC = "BTC-USDT-SWAP"
+MAJORS = {BTC, "ETH-USDT-SWAP"}
 DAY = 86400
 STABLECOINS = frozenset(
     "USDT USDC DAI FDUSD TUSD USDE USDS USDG USD1 USDP PYUSD GUSD USDD FRAX LUSD UST USTC BUSD USDJ USDTB".split()
@@ -29,6 +30,7 @@ def eligible_symbol(instrument: dict, config: IntelConfig, as_of: float) -> bool
     expires = int(instrument.get("expTime") or 0) / 1000
     return (
         valid_swap(symbol)
+        and (not config.majors_only or symbol in config.major_symbols)
         and instrument.get("state", "live") == "live"
         and instrument.get("settleCcy", "USDT") == "USDT"
         and instrument.get("instCategory", "") in ("", "1")
@@ -40,6 +42,7 @@ def eligible_symbol(instrument: dict, config: IntelConfig, as_of: float) -> bool
 def rank_universe(rows: list[dict], config: IntelConfig) -> list[dict]:
     eligible = sorted(
         (row for row in rows if row["symbol"] != BTC
+         and (not config.majors_only or row["symbol"] in config.major_symbols)
          and row["avg_daily_volume_musd"] >= config.min_avg_daily_volume_musd),
         key=lambda row: (-row["avg_daily_volume_musd"], row["symbol"]),
     )
@@ -51,7 +54,10 @@ def rank_universe(rows: list[dict], config: IntelConfig) -> list[dict]:
     selected = movers[:(slots - len(core)) // 2]
     rest = sorted((r for r in movers if r not in selected), key=lambda r: (
         -abs(r.get("oi_since_scan_pct", 0) or 0), -abs(r.get("relative_day_pct") or 0), -r["avg_daily_volume_musd"]))
-    return [btc, *core, *selected, *rest[:slots - len(core) - len(selected)]]
+    include_btc = not config.majors_only or (
+        BTC in config.major_symbols and btc["avg_daily_volume_musd"] >= config.min_avg_daily_volume_musd
+        and btc in rows)
+    return ([btc] if include_btc else []) + core + selected + rest[:slots - len(core) - len(selected)]
 
 
 async def build_universe(client, instruments: list[dict], config: IntelConfig, as_of: float, *, tickers=(), oi=None, previous=None):
@@ -82,4 +88,6 @@ async def build_universe(client, instruments: list[dict], config: IntelConfig, a
         row.update(change_24h_pct=move, volume_multiple=bars[-1].quote_volume / normal if normal else 0,
                    relative_day_pct=move - btc_move if move is not None and btc_move is not None else None,
                    oi_since_scan_pct=(now_oi / prev - 1) * 100 if now_oi and prev else None)
+    if config.majors_only and not any(i["instId"] == BTC and eligible_symbol(i, config, as_of) for i in instruments):
+        rows = [row for row in rows if row["symbol"] != BTC]
     return rank_universe(rows, config), histories

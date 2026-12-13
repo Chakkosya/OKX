@@ -51,7 +51,7 @@ def test_offline_and_custom_macro_windows_cover_before_and_after():
 
 def test_news_parser_only_emits_recent_keyword_matches():
     items = [
-        ("Exchange hacked and halts withdrawals", NOW - 120),
+        ("Coinbase hacked and halts withdrawals", NOW - 120),
         ("Rumored insolvency", NOW - timedelta(hours=25).total_seconds()),
         ("Future emergency", NOW + 1),
         ("Hackathon announced", NOW - 60),

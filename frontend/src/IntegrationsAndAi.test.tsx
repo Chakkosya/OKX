@@ -28,10 +28,12 @@ function setup(data: Record<string,unknown>={}) {
     '/integrations/ai/agy-status':{session:{state:'idle'}},
     '/control/breakeven':{results:[{instrument,detail:'已保本保护'}]}, ...data,
   }
+  const methods:string[] = []
   const reads:string[] = []
   const calls: [string,Record<string,unknown>][] = []
   const api = (async (path: string, options?: RequestInit) => {
     if (!options) reads.push(path)
+    if (options) methods.push(options.method || 'GET')
     if (options) calls.push([path,JSON.parse(String(options.body || '{}'))])
     if (path === '/control/stop-and-close') db['/account'] = {...account,control:'STOP_CLOSING'}
     if (path === '/integrations/ai/test') return {ok:false,detail:'OpenAI HTTP 429 · 额度不足'}
@@ -40,7 +42,7 @@ function setup(data: Record<string,unknown>={}) {
     return db[path] ?? {}
   }) as Api
   render(<Dashboard api={api} logout={async()=>{}}/>)
-  return {calls,reads,db,emit,user:userEvent.setup()}
+  return {calls,methods,reads,db,emit,user:userEvent.setup()}
 }
 
 afterEach(() => {cleanup(); vi.useRealTimers(); vi.unstubAllGlobals(); vi.restoreAllMocks()})
@@ -85,6 +87,7 @@ it('shows the comparison, votes, budget, stress test, replay and approval',async
     '/ai/plans':[{...budget,plan_id:'p1',status:'PENDING_APPROVAL',legs:[],entry_cancel_rules:{},post_entry_triggers:{},budget_preview:budget}]})
   expect(await screen.findByText('收益偏低')).toBeVisible()
   expect(screen.getByText('投票表决')).toBeVisible()
+  await user.click(screen.getByText('专业压测与工具轨迹'))
   expect(screen.getByText('压力测试 · Modal')).toBeVisible()
   expect(screen.getByText('同类行情回放 · 本地降级')).toBeVisible()
   await user.click(screen.getByText('批准剧本'))
@@ -325,7 +328,7 @@ it('saves independent time limits for reasoning, pressure tests and strict votin
   await fill('评审 1 单次超时（秒）','60')
   await fill('评审 2 单次超时（秒）','120')
   await fill('压测或回放单次超时（秒）','25')
-  expect(screen.getByText(/选币上限 1670 秒/)).toBeVisible()
+  expect(screen.getByText(/选币上限 2200 秒/)).toBeVisible()
   await fill('整轮超时（秒，0 为自动）','320')
   await user.click(screen.getByText('保存 AI 配置'))
   expect(calls[0][1]).toMatchObject({timeout_seconds:240,tool_timeout_seconds:25,decision_timeout_seconds:320,
@@ -352,4 +355,94 @@ it('shows readiness and market risk on the console and requests a market-only sc
   await user.click(screen.getByText('仅刷新行情情报'))
   expect(await screen.findByText('行情情报已更新')).toBeVisible()
   expect(calls).toEqual([['/ai/market/refresh',{}]])
+})
+
+it('explains the funnel and opens individual stress checks in Chinese',async()=>{
+  const names=['行情新鲜度','风险闸门','候选筛选','AI 对比','压测与风控','多模型表决','剧本状态']
+  const {user}=setup({'/ai/history':[{
+    created_at:new Date().toISOString(),action:'hold',summary:'等待确认',outcome:'stress_rejected',
+    funnel:names.map(name=>({name,status:'pass',note:'完成'})),votes:[],
+    analysis:{plain_brief:{big_picture:'大盘回暖',why_this_coin:'强于大盘',battle_plan:'等回踩',
+      risk_reward_plain:'预算 10 USDT',lesson_takeaway:'顺势而为'},re_evaluate_trigger:'SOL 回到 100 复查'},
+    tools:[{tool:'simulate_trade_plan',turn:2,args:{instrument,strategy_type:'trend_pullback',entries:[{price:'100'}],hard_stop_loss:'95',tp1:'110',tp2:'120',leverage:2},
+      result:{rejected:'尾险超限',checks:[{name:'强平尾险',actual:0.02,limit:0.01,passed:false,note:'要求 ≤ 0.01'}]}}],
+    diagnostics:{stage:'校验',error_detail:'价格不一致',raw_preview:'***'}
+  }]})
+  expect(await screen.findByText('压测未通过')).toBeVisible()
+  expect(screen.getByRole('list',{name:'决策漏斗'}).children).toHaveLength(7)
+  expect(screen.getByText('大盘回暖')).toBeVisible()
+  expect(screen.getByText('SOL 回到 100 复查')).toBeVisible()
+  expect(screen.getByText('强平尾险')).not.toBeVisible()
+  await user.click(screen.getByText('专业压测与工具轨迹'))
+  expect(screen.getByText('强平尾险')).toBeVisible()
+  expect(screen.getByText(/顺势回踩/)).toBeVisible()
+  expect(screen.getByText(/止损 95/)).toBeVisible()
+  expect(screen.getByText(/尾险超限/)).toBeVisible()
+  await user.click(screen.getByText('异常诊断详情'))
+  expect(screen.getByText('价格不一致')).toBeVisible()
+})
+
+it('switches attribution windows and dismisses or restores a headline',async()=>{
+  const news={id:'feed/1',severity:'HIGH',title:'提现暂停',source:'快讯',dismissed:false,expires_at:new Date().toISOString()}
+  const monitor={models:[],candidates:[],wake:{},setup:{mode:'paper',channels:[]},market:{fresh:true,selection:{},macro:{},stablecoins:{},ranking:[]},
+    decision_stats:{'24h':{total:1,by_outcome:{},block_reasons:{扫损概率:1}},'7d':{total:5,by_outcome:{},block_reasons:{行情过期:5}}},
+    onboarding_progress:{paper_settled:1,shadow_settled:2,shadow_continuous_seconds:86400},news_alerts:[news]}
+  const {user,calls,methods,db}=setup({'/account':{...account,risk:{}},'/ai/monitor':monitor})
+  expect(await screen.findByText('扫损概率')).toBeVisible()
+  await user.click(screen.getByText('7d'))
+  expect(screen.getByText('行情过期')).toBeVisible()
+  await user.click(screen.getByText(/新手三步实盘通行证/))
+  expect(screen.getByText(/1 \/ 7 天/)).toBeVisible()
+  db['/ai/monitor']={...monitor,news_alerts:[{...news,dismissed:true}]}
+  await user.click(screen.getByText('标记误报并忽略'))
+  expect(calls[0][0]).toBe('/v1/intel/news/feed%2F1/dismiss')
+  await user.click(await screen.findByText('恢复'))
+  expect(calls[1][0]).toBe(calls[0][0])
+  expect(methods).toEqual(['POST','DELETE'])
+})
+
+it('fills the trading profile and saves advanced overrides with the selected style',async()=>{
+  const {user,db,calls}=setup()
+  const limits={max_leverage_major:2,max_risk_pct_equity:.5,max_portfolio_risk_pct:2,min_net_rr:1.5,require_positive_ev:true}
+  const intel={majors_only:true,ai_fallback_top_k:2,min_confidence_threshold:.58}
+  const steady={limits,intel,strategy_prompt:'等回踩'}
+  const active={limits:{...limits,max_leverage_major:3,require_positive_ev:false},intel:{...intel,majors_only:false,ai_fallback_top_k:3},strategy_prompt:'寻找突破'}
+  const view={...db['/integrations'] as object,trading_profile:'balanced',profiles:{steady,balanced:steady,active}}
+  db['/integrations']=view
+  db['/trading-profile']={risk:limits,intel,integrations:{...view,trading_profile:'steady',confidence_threshold:.58,strategy_prompt:'等回踩'}}
+  await user.click(screen.getByText('接入与风控设置'))
+  await user.click(await screen.findByText('积极机会型'))
+  await user.click(screen.getByText('高级参数自定义'))
+  expect(screen.getByLabelText('压测净期望必须为正')).not.toBeChecked()
+  await user.click(screen.getByText(/稳健攒钱型 · 推荐新手/))
+  expect(screen.getByLabelText('仅限主流龙头')).toBeChecked()
+  expect(screen.getByLabelText('单笔最大亏损 %')).toHaveValue(.5)
+  const rr=screen.getByLabelText('最低净盈亏比')
+  await user.clear(rr)
+  await user.type(rr,'1.6')
+  await user.click(screen.getByText('保存画像与风控限额'))
+  expect(calls[0][0]).toBe('/trading-profile')
+  expect(calls[0][1]).toMatchObject({profile:'steady',limits:{min_net_rr:'1.6'},majors_only:true})
+  expect(await screen.findByLabelText('策略提示词')).toHaveValue('等回踩')
+})
+
+it('shows calibration and controls decision memory from the custody log', async()=>{
+  const m={calibration:{realization_ratio:.85,scenarios:[],voters:{}},decision_bias_alert:'警惕小赚大亏',
+    playbook:[{id:'sample',scope:{regime:'TREND_BULL',strategy:'trend_pullback',category:'alt'},if:'同类候选',
+      then:'等待量价确认',status:'active',support_count:8,contradict_count:2,oos_net_r:2.5,oos_wins:3,oos_losses:1,enabled:true}],
+    samples:{executed_trade:8},pending:1,new_cases:2,consolidation_log:[],
+    intel_patterns:[{driver:'macro',horizons:{'4h':{samples:7,hit_rate:.8,reliability:'high'}}}]}
+  const {user,calls,methods}=setup({'/ai/memory':m,'/ai/logs?kind=all&q=&offset=0':{items:[],total:0}})
+  await user.click(await screen.findByText('托管日志'))
+  await user.click(screen.getByText('AI 进化记忆'))
+  expect(await screen.findByText(/预期兑现比.*85%/)).toBeVisible()
+  expect(screen.getByText(/支持 8.*反例 2.*样本外净 R 2.5/)).toBeVisible()
+  expect(screen.getByText(/4h.*同向 80%/)).toBeVisible()
+  expect(screen.getByText('警惕小赚大亏')).toBeVisible()
+  await user.click(screen.getByRole('button',{name:'立即提纯'}))
+  await user.click(screen.getByRole('button',{name:'停用'}))
+  vi.spyOn(window,'confirm').mockReturnValue(true)
+  await user.click(screen.getByRole('button',{name:'删除'}))
+  expect(calls.slice(-3)).toEqual([['/ai/memory/consolidate',{}],['/ai/memory/rules/sample',{enabled:false}],['/ai/memory/rules/sample',{}]])
+  expect(methods.slice(-3)).toEqual(['POST','PATCH','DELETE'])
 })

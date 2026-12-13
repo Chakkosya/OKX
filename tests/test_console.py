@@ -76,7 +76,7 @@ def test_multi_round_timeout_budgets_survive_restart(trader, settings, monkeypat
     state = IntegrationStore(settings).state
     assert (state.ai.timeout_seconds, state.backup.timeout_seconds, state.tool_timeout_seconds) == (240, 100, 25)
     service = trader.app.state.ai_trader
-    assert service.time_budget()["total"] == 30 + 5*240 + 100 + 4*25 + 2*120
+    assert service.time_budget()["total"] == 30 + 7*240 + 100 + 6*25 + 2*120
     assert service.time_budget(review=True)["total"] == 30 + 240 + 100 + 2*120
     limits = []
     timeout = asyncio.timeout

@@ -12,6 +12,15 @@ SLIP = D(".0003")
 
 
 def simulate(job, paths=600):
+    neutral = job.get("strategy_type") in ("left_rebound", "range_swing")
+    piece = _simulate_paths(job, paths, neutral)
+    if neutral:
+        historical = _simulate_paths(job, paths, False)
+        piece.update(raw_total=historical["total"], raw_tails=historical["tails"], raw_missed=historical["missed"])
+    return piece if "shard" in job else combine([piece])
+
+
+def _simulate_paths(job, paths, neutral):
     spec = InstrumentRules(**{k: D(v) if k != "ct_val_ccy" else v for k, v in job["rules"].items()})
     sign = 1 if job["direction"] == "long" else -1
     entries = job["entries"]
@@ -25,7 +34,7 @@ def simulate(job, paths=600):
     period = int(D(str(job["funding_interval_hours"])) * 3600)
     fraction = D(job.get("partial_fraction", ".5"))
     drift = mean(returns)
-    shocks = [(x - drift) / 2 + drift / 4 for x in returns]
+    shocks = [(x - drift) / 2 + (0 if neutral else drift / 4) for x in returns]
     rng = Random(42 + job.get("shard", 0))
     stops = tails = partials = reversals = missed = incomplete = payments = trailing = 0
     profits = []
@@ -47,6 +56,7 @@ def simulate(job, paths=600):
     trail_pct = D(job.get("trailing_pct") or 0) / 100
     trail_atr = D(job.get("trailing_atr_mult") or 0) * entry * D(str(job["atr_pct_4h"])) / 100
     start_price = D(str(job.get("price") or entry))
+    single = job.get("single_exit_fallback", False)
     for _ in range(paths):
         price, stop = start_price, sl
         current = avg = paid = pnl = best = filled = D(0)
@@ -100,12 +110,14 @@ def simulate(job, paths=600):
             if sign * (price - liquidation(avg, job["direction"], lev)) <= 0:
                 tails += 1
             trailed = False
-            if took:
+            if took or single and sign * (price - tp1) >= 0:
+                if not took:
+                    took, best = True, price
                 best = max(best, price, key=lambda x: sign * x)
                 distances = [x for x in (trail_atr, trail_pct * best) if x]
                 trailed = bool(distances and sign * (best - price) >= min(distances))
             final = sign * (price - tp2) >= 0 or hour == hours or trailed
-            partial = not took and not final and not hit and sign * (price - tp1) >= 0
+            partial = not single and not took and not final and not hit and sign * (price - tp1) >= 0
             if not (hit or final or partial):
                 continue
             quantity = current * fraction if partial else current
@@ -134,7 +146,7 @@ def simulate(job, paths=600):
                  missed=missed, incomplete=incomplete, payments=payments, trailing=trailing,
                  stops=stops, tails=tails, partials=partials, reversals=reversals,
                  total=str(sum(profits)), worst=list(map(str, profits[:max(40, paths // 100)])))
-    return piece if "shard" in job else combine([piece])
+    return piece
 
 
 def combine(pieces):
@@ -143,12 +155,15 @@ def combine(pieces):
     worst = sorted(D(v) for p in pieces for v in p["worst"])[:max(1, paths // 100)]
     expectation = sum(D(p["total"]) for p in pieces) / paths
     entered = paths - sum(p.get("missed", 0) for p in pieces)
-    return {"cpu_seconds": sum(p.get("cpu_seconds", 0) for p in pieces), "fill_prob": entered / paths, "partial_fill_prob": sum(p.get("incomplete", 0) for p in pieces) / paths,
+    raw_ev = sum(D(p.get("raw_total", p["total"])) for p in pieces) / paths
+    raw_entered = paths - sum(p.get("raw_missed", p.get("missed", 0)) for p in pieces)
+    raw_tail = sum(p.get("raw_tails", p["tails"]) for p in pieces) / max(1, raw_entered)
+    return {"raw_ev_usdt": str(raw_ev), "cpu_seconds": sum(p.get("cpu_seconds", 0) for p in pieces), "fill_prob": entered / paths, "partial_fill_prob": sum(p.get("incomplete", 0) for p in pieces) / paths,
             "funding_events": sum(p.get("payments", 0) for p in pieces),
             "trailing_prob": sum(p.get("trailing", 0) for p in pieces) / max(1, entered),
             "instrument": pieces[0]["instrument"], "paths": paths, "notional_usdt": pieces[0]["notional_usdt"],
             "hit_sl_prob": stops / max(1, entered), "stop_reversal_prob": reversals / stops if stops else None,
-            "tp1_prob": partials / max(1, entered), "tail_liquidation_prob": tails / max(1, entered),
+            "tp1_prob": partials / max(1, entered), "tail_liquidation_prob": max(raw_tail, tails / max(1, entered)),
             "cvar_99_usdt": str(-mean(worst)), "expected_value_usdt": str(expectation)}
 
 
@@ -158,7 +173,7 @@ def for_budget(report, budget):
         return report
     scale = D(budget["notional_usdt"]) / D(report["notional_usdt"])
     return {**report, "notional_usdt": budget["notional_usdt"],
-            **{key: str(D(report[key]) * scale) for key in ("expected_value_usdt", "cvar_99_usdt")}}
+            **{key: str(D(report[key]) * scale) for key in ("expected_value_usdt", "raw_ev_usdt", "cvar_99_usdt") if key in report}}
 
 
 def replay(job, history):
@@ -186,13 +201,14 @@ def replay(job, history):
                     continue
                 if close - prev > 1800:
                     return
-                yield close, high, low, price, later.get("halted") if close == ts else False, True
+                yield close, high, low, price, later.get("emergency_exit", later.get("halted")) if close == ts else False, True
                 prev = close
             if ts > prev:
                 price = later["prices"][s]
-                yield ts, price, price, price, later.get("halted"), False
+                yield ts, price, price, price, later.get("emergency_exit", later.get("halted")), False
                 prev = ts
 
+    single = job.get("single_exit_fallback", False)
     for i, frame in enumerate(frames):
         if frame.get("halted") or frame.get("regime") != job["regime"]:
             continue
@@ -227,7 +243,7 @@ def replay(job, history):
                 adverse, favorable = sorted(sign * (D(str(q)) / entry - 1) for q in (low, high))
                 # Use the protective exit first when both prices are crossed inside a bar.
                 hit = adverse <= cutoff
-                if not hit and remaining == 1 and favorable >= first:
+                if not single and not hit and remaining == 1 and favorable >= first:
                     remaining -= fraction
                     pnl += fraction * (first - (1 + sign * first) * costs)
                     if job.get("move_sl_to_breakeven", True):
@@ -239,7 +255,7 @@ def replay(job, history):
                     fine_count += int(fine)
                     next_entry[s] = ts
                     break
-                if remaining < 1:
+                if remaining < 1 or single and max(peak, favorable) >= first:
                     peak = max(peak, favorable)
                     if job.get("trailing_pct"):
                         cutoff = max(cutoff, peak - (1 + sign * peak) * D(job["trailing_pct"]) / 100)
@@ -318,7 +334,7 @@ async def batch(jobs, *, app="", history=None, meter=None):
     return await asyncio.to_thread(local)
 
 
-async def optimize(job, cap, app, meter=None):
+async def optimize(job, cap, app, meter=None, limits=None):
     px = mean(D(p) for p in job["entry_zone"])
     sign = 1 if job["direction"] == "long" else -1
     tick = D(job["rules"]["tick"])
@@ -333,6 +349,6 @@ async def optimize(job, cap, app, meter=None):
                              tp2=job["target_tp"], holding_hours=24))
     results = await batch(jobs, app=app, meter=meter)
     grid = [{**r, **{k: j[k] for k in ("leverage", "sl_atr_mult", "hard_stop_loss")}} for r, j in zip(results, jobs)]
-    best = max((r for r in grid if stress_ok(r)), default=None,
+    best = max((r for r in grid if stress_ok(r, limits)), default=None,
                key=lambda r: D(r["expected_value_usdt"]) * r["leverage"] / (1 + abs(D(r["cvar_99_usdt"]))))
     return {"best": best, "grid": grid, "engine": grid[0]["engine"] if grid else "local_fallback"}

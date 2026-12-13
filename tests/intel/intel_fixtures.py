@@ -55,7 +55,7 @@ def exchange_feed(clock, monkeypatch):
                 return httpx.Response(404)
             return httpx.Response(200, text="<table><tr><td>04 Dec 2026</td><td>(123.5)</td></tr></table>")
         if not path.startswith("/api/v5/"):
-            title = "Exchange halted withdrawals after a hack" if flags["news"] else "Daily prices"
+            title = "Binance halted withdrawals after a hack" if flags["news"] else "Daily prices"
             feed = f"<rss><channel><item><title>{title}</title><pubDate>{utc_iso(now-60)}</pubDate></item></channel></rss>"
             return httpx.Response(200, text=feed)
         if path.endswith("/instruments"):

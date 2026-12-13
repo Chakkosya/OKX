@@ -100,6 +100,10 @@ def test_review_cannot_widen_and_tightens_after_funding_spike(trader, monkeypatc
     monkeypatch.setattr(trader.app.state.ai_engine, "complete", complete)
     asyncio.run(t.runtime.wake_once(time()))
     assert p["stop"] == "98" and p["review_event"] == "资金费率异动"
+    record = trader.get("/api/ai/history").json()[0]
+    assert record["outcome"] == "review_adjusted"
+    assert record["review_context"]["funding_delta_pct"] == "0.07"
+    assert record["review_context"]["entry_price"] == "100"
     assert len(t.exchange.stops) == 1
 
 

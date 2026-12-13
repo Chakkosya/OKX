@@ -88,6 +88,7 @@ export interface AiContext {
       source: string
       published_at: Timestamp
       severity: string
+      dismissed?: boolean
       matched_keywords: string[]
       link: string
     }[]

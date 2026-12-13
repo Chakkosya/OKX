@@ -18,7 +18,7 @@ def test_schema_and_public_endpoints(intel_service, exchange_feed):
         assert set(context) == {"schema_version", "timestamp", "data_freshness_ok", "data_age_seconds",
                                 "degraded_sources", "global_regime", "risk_gate", "macro_countdown",
                                 "black_swan_alerts", "action_bias", "top_candidates", "universe", "technical",
-                                "min_avg_daily_volume_musd", "scanned_count", "selection"}
+                                "min_avg_daily_volume_musd", "scanned_count", "selection", "news_emergency_exit", "market_macro_view", "market_news"}
         assert set(context["global_regime"]) == {
             "light", "state", "state_label_zh", "risk_score_0_100", "high_vol_prob_24h", "high_vol_prob_72h",
             "fear_greed_index", "fear_greed_label", "btc_price", "etf_7d_summary",
@@ -57,7 +57,7 @@ def test_schema_and_public_endpoints(intel_service, exchange_feed):
         assert feature["h4"]["ema200"] and feature["daily"]["ema200"]
         assert len(feature["returns_4h"]) == 42 and feature["funding_interval_hours"] == 8
         assert set(candidate) == {"symbol", "direction", "calibrated_confidence", "composite_score",
-                                  "reference_price", "invalidation", "reasons_zh", "volatility_advice_zh", "metrics"}
+                                  "reference_price", "mtf_alignment", "invalidation", "reasons_zh", "volatility_advice_zh", "metrics"}
         assert set(candidate["invalidation"]) == {"price", "rule_zh"}
         assert set(candidate["metrics"]) == {"rs_vs_btc_7d", "funding_rate_pct", "oi_change_24h_pct",
                                              "atr_pct_4h", "corr_with_btc_7d"}

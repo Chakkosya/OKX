@@ -41,12 +41,21 @@ interface TimeoutBudget {
 }
 
 export interface Monitor {
+  market_macro_view?: {
+    above_ema20_pct:number|null; above_ema50_pct:number|null; ema20_count:number; ema50_count:number
+    btc_7d_pct:number|null; non_btc_7d_pct:number|null; btc_minus_others_pct:number|null
+    avg_funding_rate_pct:number|null; avg_oi_change_24h_pct:number|null; fear_greed_index:number|null
+    rotation_zh:string; crowding_level:string; crowding_warning_zh:string
+  }
+  news_alerts?: {id:string;source:string;title:string;severity:string;dismissed:boolean;expires_at:string}[]
+  decision_stats?: Record<'24h'|'7d',{total:number;by_outcome:Record<string,number>;block_reasons:Record<string,number>}>
+  onboarding_progress?: {paper_settled:number;shadow_settled:number;shadow_continuous_seconds:number;shadow_ready:boolean;live:boolean}
   setup?: {mode:TradingMode;channel_configured:boolean;ai_configured:boolean;auto_wake:boolean;allow_live_auto:boolean;notifications_enabled:boolean;channels:string[];trading_alerts:boolean}
   market?: {
     fresh:boolean;external:boolean;headlines?:string[];selection:{threshold?:number;freshness_limit?:number;core_gaps?:string[]}
     macro:{macro_blackout_active?:boolean;next_event?:{title:string;timestamp:string;hours_until:number}}
     stablecoins:{status?:string;usdt_price?:number;usdc_price?:number;max_deviation_pct?:number;threshold_pct?:number}
-    ranking:{symbol:string;direction?:string;calibrated_confidence:number;selected?:boolean;filter_note_zh?:string}[]
+    ranking:{symbol:string;direction?:string;calibrated_confidence:number;selected?:boolean;filter_note_zh?:string;fallback_candidate?:boolean;mtf_alignment?:string}[]
   }
   running?: {audit_id:string;stage:string;source:string;timeout_budget?:TimeoutBudget}
   filtered?: Record<string, number>
@@ -76,7 +85,7 @@ export interface Journal {
   payoff_ratio: string | null
   max_drawdown_pct: string
   curve: { timestamp: number; equity: string }[]
-  trades: { plan_id: string; instrument: string; exit_reason: string; net_pnl_usdt: string | null
+  trades: { lesson?:Lesson; strategy_type?:string; plan_id: string; instrument: string; exit_reason: string; net_pnl_usdt: string | null
     fees_usdt: string; funding_usdt: string; closed_at: number; stop_reversal: boolean; stress: Stress }[]
 }
 
@@ -105,7 +114,12 @@ export interface ModalLoginView {
   running:boolean; auth_url:string; code:string; message:string
 }
 
+export type Profile = 'steady'|'balanced'|'active'
+export interface Lesson { source:string; verdict:string; why_pnl:string; strategy_takeaway:string }
+
 export interface IntegrationsView {
+  trading_profile?:Profile
+  profiles?:Record<Profile,{limits:Record<string,number|boolean>;intel:{majors_only:boolean;min_confidence_threshold:number;ai_fallback_top_k:number};strategy_prompt:string}>
   decision_timeout_seconds:number; tool_timeout_seconds:number
   confidence_threshold:number; strategy_prompt:string; default_strategy_prompt:string; external_intel:boolean
   backup?: Voter
@@ -174,11 +188,14 @@ export interface AgyStatusView {
 }
 
 interface Budget {
+  single_exit_fallback?:boolean; single_exit_reason?:string
   instrument: string; leverage: number; direction: string; contracts: string; margin_usdt: string
   max_loss_usdt: string; net_rr: string; liquidation_price: string
 }
 
 interface Stress {
+  raw_ev_usdt?:string; correction?:string; single_exit_reason?:string; budget_ev_usdt?:string
+  checks?:{name:string;actual:string;limit:string;passed:boolean;note:string}[]
   fallback_reason?:string
   fill_prob?: number; partial_fill_prob?: number; unit_ev?: string; rejected?: string
   notional_usdt: string; paths: number
@@ -187,6 +204,10 @@ interface Stress {
 }
 
 export interface Decision {
+  outcome?:string
+  funnel?:{name:string;status:'pass'|'warn'|'block'|'skip';note:string}[]
+  diagnostics?:{stage:string;error_detail:string;raw_preview:string}
+  review_context?:Record<string,string|null>
   timeout_budget?:TimeoutBudget;failover_reason?:string;failure_at?:string
   audit_id?: string; source?:'automatic'|'review'|'manual'; provider?:string; model_called?:boolean; reasoning_effort?:Effort
   latency_ms?:number; stage?:string; proposal_id?:string; plan_status?:string; cancel_reason?:string
@@ -201,14 +222,16 @@ export interface Decision {
   created_at: string
   downgraded?: boolean
   analysis: {
+    re_evaluate_trigger?:string
+    plain_brief?:{big_picture:string;why_this_coin:string;battle_plan:string;risk_reward_plain:string;lesson_takeaway:string}
     candidate_comparison?: Record<string,string>; market_diagnosis?: string
     bull_case?: string; bear_case?: string; key_levels?: string; tool_verification_summary?: string
   }
   budget_preview?: Budget
   stress?: Stress
   replay?: { fallback_reason?:string; samples_15m?:number; own_samples?:number; windows?: {start:number;train:number;test:number;train_mean:string;test_mean:string}[]; engine: string; sample_size: number; win_rate: number; payoff_ratio: string; max_drawdown_pct: string }
-  votes: {role?:string;effort?:Effort;model: string; approve: boolean; reason: string}[]
-  tools: { tool: string; args: {instrument?: string}; result: Stress | {symbol:string; score:string}[] }[]
+  votes: {weight?:number;abstain?:boolean;role?:string;effort?:Effort;model: string; approve: boolean; reason: string}[]
+  tools: { turn?:number;tool: string; args: {instrument?: string; strategy_type?:string;entries?:{price:string}[];hard_stop_loss?:string;tp1?:string;tp2?:string;leverage?:number;direction?:string}; result: Stress | {symbol:string; score:string}[] }[]
 }
 
 export interface Plan {
@@ -227,3 +250,23 @@ export const percent = (value: number | null | undefined) => value == null ? '�
 export const tone = (value?: string | null) => !Number(value) ? '' : Number(value) > 0 ? 'green' : 'red'
 export const coin = (symbol: string) => symbol.split('-')[0]
 export const direction = (side: string) => side === 'long' ? '多' : '空'
+
+export const strategies: Record<string,[string,string]> = {
+  trend_pullback:['顺势回踩','跟随大趋势，等价格回调再入场，避免追高。'],
+  relative_strength_breakout:['强势领涨突破','挑选跑赢大盘的标的，等价格突破关键位。'],
+  range_swing:['箱体区间波段','在反复验证的支撑和阻力之间交易，区间失效就退出。'],
+  right_confirmation:['右侧确认跟进','等价格确认趋势，再跟随入场。'],
+  left_rebound:['左侧企稳反弹','在大跌后寻找企稳迹象，用小仓位尝试反弹。'],
+}
+export function translateStrategy(text:string) {
+  return Object.entries(strategies).reduce((s,[id,[name]])=>s.split(id).join(name),text)
+}
+export const outcomes:Record<string,string> = {
+  plan_created:'剧本已创建',rule_blocked:'规则拦截',no_candidates:'无候选',ai_hold:'主动观望',
+  stress_rejected:'压测未通过',vote_rejected:'评审未通过',downgraded:'异常降级',
+  review_hold:'复评维持',review_adjusted:'复评调整',
+}
+export const alignment:Record<string,string> = {
+  aligned_bull:'多周期向上',pullback_in_uptrend:'上涨中回踩',aligned_bear:'多周期向下',
+  bounce_in_downtrend:'下跌中反弹',range_neutral:'震荡待确认',counter_trend:'逆大周期',
+}

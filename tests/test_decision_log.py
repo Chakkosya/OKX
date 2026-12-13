@@ -23,7 +23,8 @@ def test_change_threshold_applies_without_new_candles(trader, settings):
     from intel.data_pipeline import Market
     now = service.clock()
     regime = dict(btc_regime(Market(), now), light="GREEN")
-    candidate = dict(symbol=SOL, calibrated_confidence=.59, direction="LONG")
+    service.store.write("config", {"ai_fallback_top_k": 0, "min_confidence_threshold": .62})
+    candidate = dict(symbol=SOL, calibrated_confidence=.59, direction="LONG", mtf_alignment="range_neutral")
     service.store.write("latest_snapshot", dict(regime=regime, scanned_at=now, market_timestamp=now,
         core_market_failed=False, candidates=[candidate], universe=[dict(candidate, selected=True, filter_note_zh="入选精选")]))
     assert not service.ai_context()["top_candidates"]

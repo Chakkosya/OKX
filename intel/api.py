@@ -61,6 +61,17 @@ async def backtest(params: BacktestParams | None = None, service: IntelService =
         raise HTTPException(422, str(error)) from None
 
 
+@router.post("/intel/news/{alert_id:path}/dismiss")
+@router.delete("/intel/news/{alert_id:path}/dismiss")
+async def dismiss_news(alert_id: str, request: Request, service: IntelService = Depends(service_for)):
+    gate = await service.dismiss_news(alert_id, request.method == "POST")
+    trading = getattr(request.app.state, "trading", None)
+    if trading and not trading.settings.ai_context_url:
+        trading.raw = await trading.context()
+        trading.changed()
+    return gate
+
+
 @router.get("/intel/config")
 async def config(service: IntelService = Depends(service_for)):
     return service.store.config().public_view()

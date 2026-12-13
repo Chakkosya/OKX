@@ -16,7 +16,8 @@ from backend.integrations.agy_login import AgyLoginManager
 from backend.integrations.modal_login import ModalLogin
 from backend.integrations.ai_engine import AiEngine
 from backend.integrations.ai_trader import AiTraderService
-from backend.integrations.store import IntegrationStore
+from backend.integrations.store import IntegrationStore, trading_profile
+from backend.risk import RiskPatch
 from backend.okx.models import TradingError
 from backend.trading import TradingService
 from backend.runtime import Runtime
@@ -39,6 +40,10 @@ def create_app(settings: Settings | None = None, dist_dir: Path | None = None) -
             intel_context=application.state.intel_service.ai_context,
             store=store,
         )
+        if not any((store.data_dir / name).exists() for name in ("limits.json", "config.json", "integrations.json", "trade_plans.json")):
+            profile = trading_profile("balanced")
+            service.risk.update_limits(RiskPatch(**profile["limits"]))
+            await application.state.intel_service.update_config(profile["intel"])
         ai_trader = AiTraderService(service, store, ai_engine)
         application.state.integrations = store
         application.state.agy_login = agy_login

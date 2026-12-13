@@ -1,4 +1,7 @@
 import asyncio
+import csv
+import io
+import json
 from time import time
 from typing import Literal
 
@@ -9,8 +12,8 @@ from backend.auth import COOKIE, origin_allowed, require_auth
 from backend.integrations.agy_login import AgyLoginManager
 from backend.integrations.modal_login import check_modal_app
 from backend.integrations.ai_engine import AiEngine, validate_openai_base_url
-from backend.integrations.ai_trader import AiTraderService, DEFAULT_STRATEGY_PROMPT
-from backend.integrations.store import AiConfig, IntegrationStore, ReasoningEffort, is_blank_or_masked
+from backend.integrations.ai_trader import AiTraderService
+from backend.integrations.store import trading_profile, AiConfig, IntegrationStore, ReasoningEffort, is_blank_or_masked
 from backend.integrations.ai_engine import resolve_agy_binary
 from backend.okx.models import Money, Order, TradingError
 from backend.risk import RiskPatch
@@ -182,6 +185,36 @@ async def patch_risk(body: RiskPatch, service: TradingService = Depends(trading)
         return await service.patch_risk(body)
 
 
+class ProfilePatch(BaseModel):
+    profile: Literal["steady", "balanced", "active"] | None = None
+    limits: RiskPatch | None = None
+    majors_only: bool | None = None
+    min_confidence_threshold: float | None = Field(None, ge=0, le=1)
+    ai_fallback_top_k: int | None = Field(None, ge=0, le=5)
+    news_blackout_hours: float | None = Field(None, ge=1, le=24)
+    news_emergency_exit: bool | None = None
+
+
+@protected.patch("/trading-profile")
+async def apply_profile(body: ProfilePatch, service: TradingService = Depends(trading)):
+    preset = trading_profile(body.profile) if body.profile else {}
+    updates = body.model_dump(exclude_none=True, exclude={"limits", "profile"})
+    selection = {**preset.get("intel", {}), **updates}
+    limits = body.limits.model_dump(exclude_unset=True, exclude={"kill_switch"}) if body.limits else {}
+    patch = RiskPatch(**{**preset.get("limits", {}), **limits})
+    async with service.lock:
+        intel = service.runtime.intel
+        if selection and not service.settings.ai_context_url:
+            await intel.update_config(selection)
+            service.raw = await service.context()
+            service.runtime.scan_requested.set()
+        if body.profile:
+            service.store.update_ai(trading_profile=body.profile, strategy_prompt=preset["strategy_prompt"])
+        risk = await service.patch_risk(patch)
+    return dict(risk=risk, intel=intel.store.config().public_view(),
+                integrations=_integrations_snapshot(service.store, service))
+
+
 @protected.post("/risk/emergency-stop")
 async def emergency_stop(service: TradingService = Depends(trading)):
     service.risk.kill_switch = True
@@ -197,7 +230,8 @@ def backtest(body: BacktestRequest) -> Comparison:
 def _integrations_snapshot(store: IntegrationStore, service: TradingService) -> dict:
     agy_installed = resolve_agy_binary(store.state.ai.agy_binary_path) is not None
     view = store.public_view(active_mode=service.mode, agy_installed=agy_installed)
-    view["default_strategy_prompt"] = DEFAULT_STRATEGY_PROMPT
+    view["profiles"] = {key: trading_profile(key) for key in ("steady", "balanced", "active")}
+    view["default_strategy_prompt"] = view["profiles"][store.state.trading_profile]["strategy_prompt"]
     view["external_intel"] = bool(service.settings.ai_context_url)
     if service.runtime:
         view["confidence_threshold"] = service.runtime.intel.store.config().min_confidence_threshold
@@ -515,6 +549,42 @@ async def journal(service: TradingService = Depends(trading)):
         return service.engine.journal.view(service.account or await service.reconcile(), service.risk)
 
 
+class RuleSwitch(BaseModel):
+    enabled: bool
+
+
+@protected.get("/ai/memory")
+async def ai_memory(trader: AiTraderService = Depends(ai_trader_dep)):
+    t = trader.trading
+    return trader.memory.view(t.mode, t.engine.journal)
+
+
+@protected.post("/ai/memory/consolidate", status_code=202)
+async def consolidate_memory(trader: AiTraderService = Depends(ai_trader_dep)):
+    mode = trader.trading.mode
+    trader.memory.request_consolidation(mode)
+    return {"status": "queued", "mode": mode}
+
+
+@protected.patch("/ai/memory/rules/{rule_id}")
+async def switch_rule(rule_id: str, body: RuleSwitch, trader: AiTraderService = Depends(ai_trader_dep)):
+    try:
+        await trader.memory.edit_rule(trader.trading.mode, rule_id, body.enabled)
+    except KeyError:
+        raise TradingError("未找到规则", 404) from None
+    except ValueError as exc:
+        raise TradingError(str(exc), 400) from None
+    return {"enabled": body.enabled}
+
+
+@protected.delete("/ai/memory/rules/{rule_id}", status_code=204)
+async def delete_rule(rule_id: str, trader: AiTraderService = Depends(ai_trader_dep)):
+    try:
+        await trader.memory.edit_rule(trader.trading.mode, rule_id, None)
+    except KeyError:
+        raise TradingError("未找到规则", 404) from None
+
+
 @protected.post("/ai/analyze")
 async def ai_analyze(
     body: AiAnalyzeRequest, response: Response,
@@ -534,6 +604,24 @@ async def ai_execute_proposal(
     trader: AiTraderService = Depends(ai_trader_dep),
 ):
     return await trader.execute_proposal(proposal_id)
+
+
+@protected.get("/ai/logs/export")
+def export_logs(format: Literal["json", "csv"] = "json", trader: AiTraderService = Depends(ai_trader_dep)):
+    headers = {"Content-Disposition": f'attachment; filename="ai-decisions.{format}"'}
+    rows = list(trader.export_rows())
+    if format == "json":
+        return Response(json.dumps(rows, ensure_ascii=False, default=str), media_type="application/json", headers=headers)
+    buf = io.StringIO()
+    fields = ["created_at", "audit_id", "mode", "source", "instrument", "outcome", "summary", "analysis",
+              "funnel", "tools", "votes", "diagnostics", "review_context", "stress", "budget_preview", "trade"]
+    writer = csv.DictWriter(buf, fieldnames=fields)
+    writer.writeheader()
+    for row in rows:
+        row["instrument"] = row.get("instrument") or (row.get("plan") or {}).get("instrument")
+        writer.writerow({k: json.dumps(row[k], ensure_ascii=False, default=str)
+                         if isinstance(row.get(k), (dict, list)) else row.get(k) for k in fields})
+    return Response(buf.getvalue().encode("utf-8-sig"), media_type="text/csv", headers=headers)
 
 
 @protected.get("/ai/logs")

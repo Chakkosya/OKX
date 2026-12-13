@@ -118,7 +118,11 @@ def _sanitize_detail(message: str, secrets_to_mask: tuple[str, ...]) -> str:
     for secret in secrets_to_mask:
         if secret and secret in cleaned:
             cleaned = cleaned.replace(secret, "***")
-    return cleaned
+    cleaned = re.sub(r"(?i)\bBearer\s+[^\s\"',}]+", "Bearer ***", cleaned)
+    cleaned = re.sub(
+        r"""(?ix)(\b(?:api[ _-]?(?:key|secret)|passphrase|authorization|(?:access[ _-]?)?token|secret|password|key)\b["']?\s*[:=]\s*)(?:"[^"]*"|'[^']*'|[^\s,;&}]+)""",
+        r"\1***", cleaned)
+    return re.sub(r"\b(?:sk-[\w-]{8,}|AIza[\w-]{20,})", "***", cleaned)
 
 
 class AiEngine:

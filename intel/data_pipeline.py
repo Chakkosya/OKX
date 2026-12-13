@@ -259,7 +259,7 @@ class DataPipeline:
         oi_values = {r["instId"]: float(r["oi"]) for r in open_interest if r.get("oi")}
         universe, daily = await build_universe(self, instruments, config, as_of, tickers=tickers,
                                                 oi=oi_values, previous=getattr(self, "previous_oi", {}))
-        symbols = [row["symbol"] for row in universe]
+        symbols = list(dict.fromkeys([BTC, *(row["symbol"] for row in universe)]))
         bars, derivatives, daily_bars = await asyncio.gather(
             asyncio.gather(*(self.candles(symbol, "4H", 260, as_of=None if live_cutoff else as_of)
                              for symbol in symbols)),

@@ -18,7 +18,7 @@ type Tab = keyof typeof tabs
 function RiskOverview({ context }: { context: AiContext }) {
   const { global_regime: regime, risk_gate: gate, macro_countdown: macro, black_swan_alerts: alerts } = context
   const stable = alerts.stablecoin_status
-  const highRiskNews = alerts.news_alerts.filter(news => news.severity === 'HIGH')
+  const highRiskNews = alerts.news_alerts.filter(news => news.severity === 'HIGH' && !news.dismissed)
   const halted = !gate.allow_new_entries || regime.light === 'RED' || macro.macro_blackout_active
     || stable.status === 'DEPEG' || highRiskNews.length > 0
   const next = macro.next_event

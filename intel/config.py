@@ -87,6 +87,14 @@ class Notifications(BaseModel):
 
 
 class IntelConfig(BaseModel):
+    majors_only: bool = False
+    major_symbols: list[str] = Field(default_factory=lambda: [
+        f"{coin}-USDT-SWAP" for coin in "BTC ETH SOL BNB XRP DOGE ADA AVAX".split()
+    ])
+    ai_fallback_top_k: int = Field(2, ge=0, le=5)
+    news_blackout_hours: float = Field(6.0, ge=1, le=24)
+    news_emergency_exit: bool = False
+    dismissed_news_ids: dict[str, float] = Field(default_factory=dict)
     preset: Preset | Literal["custom"] = "balanced"
     universe_size: int = Field(40, ge=15, le=50)
     min_listing_days: int = Field(180, ge=0)

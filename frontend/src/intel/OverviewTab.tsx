@@ -127,7 +127,7 @@ function UniverseTable({ rows, selected }: { rows: UniverseRow[]; selected: Set<
           <th scope="row">{row.symbol}</th><td>{num(row.composite_score)}</td>
           <td>{probability(row.calibrated_confidence)}</td>
           <td>{pct(sortValue(row, 'rs_vs_btc_7d'))}</td><td>{pct(sortValue(row, 'funding_rate_pct'), 4)}</td>
-          <td>{selected.has(row.symbol) ? <span className="green">入选</span> : row.filter_note_zh || '—'}</td>
+          <td>{selected.has(row.symbol) ? <span className="green">{row.filter_note_zh?.includes('保底') ? row.filter_note_zh : '入选'}</span> : row.filter_note_zh || '—'}</td>
         </tr>)}</tbody>
       </table>
     </div>}

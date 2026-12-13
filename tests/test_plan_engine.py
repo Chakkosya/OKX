@@ -209,7 +209,10 @@ def test_time_trailing_and_credit_limits(trader):
     p = arm(t, intel())
     t.risk.limits.max_order_notional_usdt = D(10)
     quote(trader, SOL, 100)
-    assert not t.exchange.book
+    assert p["budget_preview"]["single_exit_fallback"]
+    assert D(quote(trader, SOL, 110)[SOL]["contracts"]) == D(".1")
+    assert not quote(trader, SOL, 120)
+    assert p["exit_reason"] == "take_profit_final"
 
 
 def test_drawdown_pause_keeps_exits_active(trader):

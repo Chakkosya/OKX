@@ -1,6 +1,7 @@
 import { useState } from 'react'
 import { payload, type Api } from './api'
-import { channelNames, coin, modes, number, percent, type Account, type Monitor } from './types'
+import { Hint } from './TradingGuide'
+import { alignment, channelNames, coin, modes, number, percent, type Account, type Monitor } from './types'
 
 function Readiness({account:a,monitor:m}:{account?:Account;monitor:Monitor}) {
   const setup = m.setup!, market = m.market!
@@ -33,9 +34,14 @@ export function MarketOverview({api,account,monitor:m,refresh,openSettings}:{
 }) {
   const [loading,setLoading] = useState(false)
   const [message,setMessage] = useState('')
+  const [period,setPeriod] = useState<'24h'|'7d'>('24h')
   const market = m?.market
   if (!m?.setup || !market) return null
   const {macro,stablecoins:stable,ranking,selection} = market
+  const macroView = m.market_macro_view
+  const stats = m.decision_stats?.[period]
+  const reasons = Object.entries(stats?.block_reasons ?? {}).sort((a,b)=>b[1]-a[1])
+  const held = reasons.reduce((sum,[,n])=>sum+n,0)
   const next = macro.next_event
   const minutes = next && Math.max(0,Math.ceil((Date.parse(next.timestamp) - Date.now()) / 60000))
   async function refreshMarket() {
@@ -48,7 +54,35 @@ export function MarketOverview({api,account,monitor:m,refresh,openSettings}:{
     } catch (e) { setMessage((e as Error).message) }
     finally { setLoading(false) }
   }
+  async function toggleNews(id:string,dismissed:boolean) {
+    setLoading(true)
+    try {
+      await api('/v1/intel/news/'+encodeURIComponent(id)+'/dismiss',{method:dismissed?'DELETE':'POST'})
+      await refresh()
+      setMessage(dismissed?'已恢复告警，风险闸门已更新':'已忽略这条新闻，风险闸门已更新')
+    } catch (e) { setMessage((e as Error).message) }
+    finally { setLoading(false) }
+  }
   return <section className="panel setup" aria-label="托管就绪清单">
+    {(macroView || stats) && <div className="monitor-grid big-picture">
+      {macroView && <section className="inset"><div className="section-head"><h2>市场大局观</h2>
+        <span className="tag">{market.fresh ? 'BTC · '+(account?.regime?.state_label_zh || '待确认') : '行情待更新'}</span></div>
+        <p>市场广度<Hint term="市场广度"/> · 站上日线均线的比例</p>
+        {([20,50] as const).map(n=><div className="bar-line" key={n}><small>EMA{n} · {macroView[`ema${n}_count`]} 个</small>
+          <progress max={100} value={macroView[`above_ema${n}_pct`] ?? 0}/>
+          <strong>{number(macroView[`above_ema${n}_pct`],1)}%</strong></div>)}
+        <p><strong>资金轮动</strong>　{macroView.rotation_zh}</p>
+        <small>近 7 日 BTC {number(macroView.btc_7d_pct)}% · 其他平均 {number(macroView.non_btc_7d_pct)}% · 相差 {number(macroView.btc_minus_others_pct)} 个百分点</small>
+        <p className={macroView.crowding_level==='normal'?'':'yellow'}><strong>拥挤度</strong>　{macroView.crowding_warning_zh}</p>
+        <small>平均资金费率<Hint term="资金费率"/> {number(macroView.avg_funding_rate_pct,4)}% · 24h 持仓量 {number(macroView.avg_oi_change_24h_pct)}% · 恐慌贪婪 {number(macroView.fear_greed_index)}</small>
+      </section>}
+      {stats && <section className="inset"><div className="section-head"><h2>未开单原因</h2><div className="mode-group">
+        {(['24h','7d'] as const).map(p=><button key={p} aria-pressed={p===period} onClick={()=>setPeriod(p)}>{p}</button>)}</div></div>
+        <small>共 {stats.total} 次决策 · 创建 {stats.by_outcome.plan_created || 0} 个剧本 · {held} 次未开单</small>
+        {reasons.map(([reason,n])=><div key={reason} className="bar-line"><small>{reason}</small>
+          <progress max={held} value={n}/><strong>{n} 次</strong></div>)}
+        {!held && <p>这段时间暂无未开单记录。</p>}</section>}
+    </div>}
     <div className="section-head"><h2>托管就绪清单</h2><button onClick={openSettings}>检查接入设置</button></div>
     <Readiness account={account} monitor={m}/>
     <div className="section-head">
@@ -62,7 +96,13 @@ export function MarketOverview({api,account,monitor:m,refresh,openSettings}:{
     {!m.scan && !market.fresh && <p className="yellow">等待首次巡检，尚无可用行情快照。</p>}
     {!!selection.core_gaps?.length && <p className="yellow">数据缺口　{selection.core_gaps.join('、')}</p>}
     {!!(m.scan || market.fresh) && !!m.gate?.halt_reasons?.length && <p className="yellow">{m.gate.halt_reasons.join(' · ')}</p>}
-    {market.headlines?.map((title,i)=><p key={i}>高危新闻 · {title}</p>)}
+    {!!m.news_alerts?.length && <section className="news-list"><h3>新闻告警</h3>{m.news_alerts.map(n=>
+      <div className="news-row" key={n.id}>
+        <div><strong className={n.dismissed?'muted':n.severity==='HIGH'?'red':'yellow'}>{n.dismissed?'已忽略':n.severity==='HIGH'?'高危 · 暂停开仓':'常规提示'}</strong>　{n.title}
+          <br/><small>{n.source} · 至 {new Date(n.expires_at).toLocaleString()}</small></div>
+        {market.external ? <small>由外部情报源管理</small> : <button disabled={loading} onClick={()=>toggleNews(n.id,n.dismissed)}>{n.dismissed?'恢复':'标记误报并忽略'}</button>}
+      </div>)}</section>}
+    {!m.news_alerts?.length && market.headlines?.map((title,i)=><p key={i}>高危新闻 · {title}</p>)}
     {!!(m.scan || market.fresh) && !!m.gate?.caution_reasons?.length && <p>{m.gate.caution_reasons.join(' · ')}</p>}
     <div className="market-facts">
       <div><small>宏观事件{macro.macro_blackout_active ? ' · 静默中':''}</small>
@@ -74,10 +114,10 @@ export function MarketOverview({api,account,monitor:m,refresh,openSettings}:{
         </strong></div>
     </div>
     <details><summary>观察池排名 · {ranking.length} 个已评分 · 门槛 {percent(selection.threshold)}</summary>
-      {ranking.length ? <div className="table-wrap"><table><thead><tr><th>排名</th><th>合约</th><th>方向</th><th>置信度</th><th>筛选结果</th></tr></thead>
+      {ranking.length ? <div className="table-wrap"><table><thead><tr><th>排名</th><th>合约</th><th>方向</th><th>置信度</th><th>多周期</th><th>筛选结果</th></tr></thead>
         <tbody>{ranking.map((row,i)=><tr key={row.symbol}><td>{i+1}</td><td>{coin(row.symbol)}</td>
           <td>{row.direction==='LONG'?'多':row.direction==='SHORT'?'空':'—'}</td><td>{percent(row.calibrated_confidence)}</td>
-          <td>{row.selected?'精选':row.filter_note_zh || '观察'}</td></tr>)}</tbody></table></div> :
+          <td>{alignment[row.mtf_alignment ?? ''] || '—'}</td><td>{row.selected && !row.fallback_candidate?'精选':row.filter_note_zh || '观察'}</td></tr>)}</tbody></table></div> :
         <p>本轮暂无可评分标的</p>}
     </details>
   </section>

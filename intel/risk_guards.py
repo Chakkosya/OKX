@@ -116,19 +116,66 @@ NEWS_RULES = {
     keyword: re.compile(r"\b" + pattern + r"\b", re.IGNORECASE)
     for keyword, pattern in zip(KEYWORDS, ("depeg(?:ged|ging|s)?", "hack(?:ed|ing|s)?",
                                            "exploit(?:ed|s)?", "insolven(?:cy|t)", "bankrupt(?:cy)?",
-                                           "halt(?:s|ed|ing)? withdrawals", "sec lawsuit", "emergency",
+                                           "(?:halt|suspend|pause)(?:s|ed|ing)? (?:all )?withdrawals", "sec lawsuit", "emergency",
                                            "peg broken", "frozen"))
 }
 
 
-def parse_news_feed(source: str, xml: str, now: float) -> list[dict]:
+SYSTEMIC = re.compile(
+    r"\b(?:binance|okx|bybit|coinbase|kraken|bitfinex|bitget|upbit|tether|circle|usdt|usdc|dai|"
+    r"bitcoin|btc|ethereum|eth|solana|sol|bnb chain|arbitrum|base mainnet|stablecoins?|major exchange)\b"
+    r"|币安|欧易|比特币|以太坊|稳定币", re.I)
+BACKGROUND = re.compile(
+    r"\b(?:how to|guide|tutorial|timeline|recap|revisits?|lessons? (?:from|learned)|anniversaries|historic|explained|anniversary|retrospective|look back|years? (?:ago|later)|"
+    r"repayments?|reimbursements?|compensation|payouts?|recovery plan|victims? (?:receive|to receive)|"
+    r"denies|debunks?|averted|historical|past exploits?|hack prevention)\b|教程|回顾|周年|赔付|辟谣", re.I)
+DANGERS = [NEWS_RULES[key] for key in KEYWORDS if key not in ("emergency", "sec lawsuit", "frozen")]
+
+
+def news_severity(title, description=""):
+    for sentence in re.split(r"[.!?。！？]\s*|\n", f"{title}\n{description}"):
+        if (SYSTEMIC.search(sentence) and any(pattern.search(sentence) for pattern in DANGERS)
+                and not BACKGROUND.search(title) and not BACKGROUND.search(sentence)):
+            return "HIGH"
+    return "MEDIUM"
+
+
+DRIVERS = {
+    "etf_flow": r"\b(?:etfs?|inflows?|outflows?|blackrock|grayscale)\b|资金流入|资金流出",
+    "regulatory": r"\b(?:sec|cftc|regulat\w*|lawsuit|legislation|ban)\b|监管|起诉",
+    "macro": r"\b(?:fed|fomc|inflation|cpi|payrolls?|rate cuts?|interest rates?)\b|美联储|降息|通胀",
+    "exchange_risk": r"\b(?:binance|coinbase|okx|bybit|withdrawals|exchange|hack\w*|depeg\w*)\b|交易所",
+    "project": r"\b(?:upgrade|launch\w*|unlock\w*|mainnet|airdrop|fork|staking)\b|升级|解锁",
+    "sentiment": r"\b(?:rally|surge\w*|slump|sell-off|crash|fear|greed|liquidations?|bitcoin|ethereum|crypto)\b",
+}
+ASSETS = {"BTC": "bitcoin|比特币", "ETH": "ethereum|ether|以太坊", "SOL": "solana", "BNB": "binance coin",
+          "XRP": "ripple", "DOGE": "dogecoin", "ADA": "cardano", "AVAX": "avalanche"}
+
+
+def describe_news(title, symbols=()):
+    driver = next((key for key, words in DRIVERS.items() if re.search(words, title, re.I)), None)
+    names = {s.split("-")[0] for s in symbols} | ASSETS.keys()
+    related = [f"{name}-USDT-SWAP" for name in sorted(names)
+               if re.search(rf"\b{name}\b", title) or name in ASSETS and
+               re.search(rf"\b(?:{ASSETS[name]})\b", title, re.I)]
+    up = re.search(r"\b(?:inflows?|approval|approves?|surge\w*|rally|record high|gains?|rises?|cuts?|buy\w*)\b|上涨|获批|流入", title, re.I)
+    down = re.search(r"\b(?:outflows?|reject\w*|ban|falls?|drops?|crash\w*|sell-off|hack\w*|depeg\w*|lawsuit|fear|plunge\w*)\b|下跌|流出", title, re.I)
+    sentiment = "neutral" if bool(up) == bool(down) else "positive" if up else "negative"
+    return dict(driver=driver or ("project" if related else "sentiment"), symbols=related,
+                sentiment=sentiment, relevant=bool(driver or related))
+
+
+def parse_news_feed(source: str, xml: str, now: float, *, include_market=False) -> list[dict]:
     root = ElementTree.fromstring(xml)
     alerts = []
     for node in [*root.iter("item"), *root.iter("{*}entry")]:
         title = node.findtext("{*}title", "").strip()
         description = node.findtext("{*}description") or node.findtext("{*}summary", "")
         matched = [word for word, pattern in NEWS_RULES.items() if pattern.search(f"{title} {description}")]
-        if not title or not matched:
+        if not title or not matched and not include_market:
+            continue
+        tags = describe_news(title)
+        if not matched and not tags["relevant"] and not re.search(r"\b[A-Z]{2,8}\b", title):
             continue
         raw_date = node.findtext("{*}pubDate") or node.findtext("{*}published") or node.findtext("{*}updated")
         if not raw_date:
@@ -145,8 +192,9 @@ def parse_news_feed(source: str, xml: str, now: float) -> list[dict]:
             continue
         link_node = node.find("{*}link")
         link = (link_node.get("href") or link_node.text or "").strip() if link_node is not None else ""
-        alerts.append({"id": link or f"{source}:{timestamp}:{title}", "title": title, "source": source,
-                       "published_at": utc_iso(timestamp), "severity": "HIGH", "matched_keywords": matched,
+        alerts.append({**tags, "id": link or f"{source}:{timestamp}:{title}", "title": title, "source": source,
+                       "published_at": utc_iso(timestamp), "severity": news_severity(title, description),
+                       "matched_keywords": matched, "classified": True,
                        "link": link if link.startswith(("https://", "http://")) else ""})
     return alerts
 
@@ -161,18 +209,19 @@ async def fetch_news(pipeline, now: float, feeds=None) -> tuple[list[dict], bool
             degraded = True
             continue
         try:
-            for alert in parse_news_feed(source, response.text, now):
+            for alert in parse_news_feed(source, response.text, now, include_market=True):
                 alerts[alert["id"]] = alert
         except ElementTree.ParseError:
             degraded = True
     return sorted(alerts.values(), key=lambda alert: alert["published_at"], reverse=True), degraded
 
 
-def apply_risk_gate(context: dict, candidates: list[dict], threshold: float) -> None:
+def apply_risk_gate(context: dict, candidates: list[dict], threshold: float, fallback_top_k: int = 0,
+                    *, fallback_pool: list[dict] | None = None) -> None:
     regime = context["global_regime"]
     stablecoins = context["black_swan_alerts"]["stablecoin_status"]
     news = context["black_swan_alerts"]["news_alerts"]
-    candidates = [item for item in candidates if item["calibrated_confidence"] >= threshold]
+    qualified = [item for item in candidates if item["calibrated_confidence"] >= threshold]
     stops, cautions = [], []
     if regime["light"] == "RED":
         stops.append("BTC 大盘红灯，波动风险过高")
@@ -182,9 +231,19 @@ def apply_risk_gate(context: dict, candidates: list[dict], threshold: float) -> 
         stops.append("高影响宏观数据处于静默窗口")
     if stablecoins["status"] == "DEPEG":
         stops.append("稳定币价格偏离已超过脱锚阈值")
-    if any(item["severity"] == "HIGH" for item in news):
-        stops.append("近 24 小时存在高危新闻告警")
-    if not candidates:
+    active = [item for item in news if not item.get("dismissed")]
+    if any(item["severity"] == "HIGH" for item in active):
+        stops.append("静默窗口内存在高危新闻告警")
+    if any(item["severity"] == "MEDIUM" for item in active):
+        cautions.append("有常规新闻风险提示，请核对相关标的")
+    if not stops and not qualified and fallback_top_k:
+        ranked = sorted(fallback_pool or candidates, key=lambda r: -r["calibrated_confidence"])
+        for row in ranked[:fallback_top_k]:
+            gap = round(max(0, threshold - row["calibrated_confidence"]) * 100, 2)
+            note = f"保底入围 · 距门槛差 {gap:g} 个百分点"
+            qualified.append(dict(row, fallback_candidate=True, confidence_gap_pct=gap,
+                                  filter_note_zh=note, reasons_zh=[note, *row.get("reasons_zh", [])]))
+    if not qualified and not stops:
         stops.append("当前没有达到置信度门槛的标的")
     if regime["light"] == "YELLOW":
         cautions.append("大盘黄灯，建议缩小仓位")
@@ -193,10 +252,11 @@ def apply_risk_gate(context: dict, candidates: list[dict], threshold: float) -> 
     if context["degraded_sources"]:
         cautions.append("部分数据来源暂不可用")
     context["action_bias"] = "NO_TRADE" if stops else "SIGNAL"
-    context["top_candidates"] = [] if stops else candidates
+    context["top_candidates"] = [] if stops else qualified
     context["risk_gate"] = {
         "allow_new_entries": not stops,
-        "suggested_exposure_multiplier": 0.0 if stops else 0.5 if cautions else 1.0,
+        "suggested_exposure_multiplier": 0.0 if stops else 0.5 if (
+            regime["light"] == "YELLOW" or stablecoins["status"] == "WARN") else 1.0,
         "halt_reasons": stops, "caution_reasons": cautions,
         "plain_summary_zh": "当前建议空仓观望" if stops else "允许参考精选信号，按建议系数控制仓位",
     }

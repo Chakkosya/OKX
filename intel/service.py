@@ -11,9 +11,9 @@ from intel.data_pipeline import FOUR_HOURS, DataPipeline, Market, data_freshness
 from intel.models import btc_regime, extract_factors, fit_calibrator, historical_examples, select_candidates
 from intel.notifications import send_notifications
 from intel.paper_tracker import record_scan, settle_records, tracker_view
-from intel.risk_guards import apply_risk_gate, check_stablecoins, fetch_macro_events, fetch_news, macro_countdown, stablecoin_status
+from intel.risk_guards import apply_risk_gate, check_stablecoins, describe_news, fetch_macro_events, fetch_news, macro_countdown, news_severity, stablecoin_status
 from intel.universe import BTC, DAY
-from intel.technical import snapshot as technical_snapshot
+from intel.technical import market_macro_view, snapshot as technical_snapshot
 
 COOLDOWN_SECONDS = 30
 
@@ -54,13 +54,34 @@ class IntelService:
             if stablecoin_status(usdt, usdc, config.stablecoin_depeg_threshold_pct, checked)["status"] != "DEPEG":
                 usdt = usdc = None
         stablecoins = stablecoin_status(usdt, usdc, config.stablecoin_depeg_threshold_pct, checked)
-        news = [item for item in snapshot.get("news", [])
-                if now - DAY <= datetime.fromisoformat(item["published_at"]).timestamp() <= now]
+        news, market_news, titles = [], [], set()
+        observed = [r["symbol"] for r in snapshot.get("universe", [])]
+        for item in snapshot.get("news", []):
+            stamp = datetime.fromisoformat(item["published_at"]).timestamp()
+            if not stamp <= now < stamp + DAY:
+                continue
+            severity = item["severity"] if item.get("classified") else news_severity(item["title"])
+            title = " ".join(item["title"].casefold().split())
+            dismissed = config.dismissed_news_ids.get(item["id"], 0) > now
+            if severity != "HIGH" and not dismissed and len(market_news) < 15 and title not in titles:
+                tags = describe_news(item["title"], observed)
+                if tags.pop("relevant") or item.get("matched_keywords"):
+                    titles.add(title)
+                    market_news.append({**tags, **{k: item.get(k) for k in ("title", "source", "published_at")}})
+            if stamp <= now < stamp + config.news_blackout_hours * 3600 and item.get("matched_keywords", True):
+                news.append(dict(item, severity=severity, dismissed=dismissed,
+                                 expires_at=utc_iso(stamp + config.news_blackout_hours * 3600)))
         degraded = set(snapshot.get("degraded_sources", ["okx_market", "alternative_fng", "etf_farside"]))
         if usdt is None or usdc is None or snapshot.get("stablecoin_degraded"):
             degraded.add("okx_stablecoin")
         if snapshot.get("news_degraded", True):
             degraded.add("crypto_rss")
+        universe = [dict(r) for r in snapshot.get("universe", [])
+                    if (not config.majors_only or r["symbol"] in config.major_symbols)
+                    and r.get("avg_daily_volume_musd", config.min_avg_daily_volume_musd) >= config.min_avg_daily_volume_musd]
+        symbols = {r["symbol"] for r in universe}
+        technical = {s: r for s, r in snapshot.get("technical", {}).items() if s in symbols}
+        regime = snapshot.get("regime") or btc_regime(Market(), now)
         context = {
             "schema_version": "1.0", "timestamp": utc_iso(snapshot["scanned_at"]) if "scanned_at" in snapshot else None,
             "data_freshness_ok": fresh, "data_age_seconds": age, "degraded_sources": sorted(degraded),
@@ -68,17 +89,29 @@ class IntelService:
             "selection": dict(threshold=config.min_confidence_threshold,
                               freshness_limit=config.data_freshness_max_age_seconds,
                               core_gaps=snapshot.get("core_gaps", []), calibration=snapshot.get("model_meta", {})),
-            "universe": [dict(r) for r in snapshot.get("universe", [])], "technical": snapshot.get("technical", {}),
+            "market_news": market_news, "universe": universe, "technical": technical, "news_emergency_exit": config.news_emergency_exit,
+            "market_macro_view": market_macro_view(technical, regime.get("fear_greed_index"), snapshot.get("btc_7d_pct")),
             "min_avg_daily_volume_musd": config.min_avg_daily_volume_musd,
-            "global_regime": snapshot.get("regime") or btc_regime(Market(), now),
+            "global_regime": regime,
             "macro_countdown": macro_countdown(config, now, remote),
             "black_swan_alerts": {"stablecoin_status": stablecoins, "news_alerts": news},
         }
-        apply_risk_gate(context, snapshot.get("candidates", [])[:config.max_candidates], config.min_confidence_threshold)
-        active = {row["symbol"] for row in context["top_candidates"]}
+        ranked = [dict(r, mtf_alignment=technical.get(r["symbol"], {}).get("mtf_alignment", "range_neutral"))
+                  for r in snapshot.get("candidates", []) if r["symbol"] in symbols
+                  or ("universe" not in snapshot and (not config.majors_only or r["symbol"] in config.major_symbols))]
+        normal = [r for r in ranked if not r.get("reserve")][:config.max_candidates]
+        if not normal and ranked:
+            normal = [dict(max(ranked, key=lambda r: r["calibrated_confidence"]), reserve=False)]
+        apply_risk_gate(context, normal, config.min_confidence_threshold, config.ai_fallback_top_k,
+                        fallback_pool=ranked)
+        active = {row["symbol"]: row for row in context["top_candidates"]}
         for row in context["universe"]:
             confidence = row.get("calibrated_confidence")
-            if confidence is not None and confidence < config.min_confidence_threshold:
+            pick = active.get(row["symbol"])
+            if pick:
+                row.update(selected=True, filter_note_zh=pick.get("filter_note_zh", "入选精选"),
+                           fallback_candidate=pick.get("fallback_candidate", False), mtf_alignment=pick["mtf_alignment"])
+            elif confidence is not None and confidence < config.min_confidence_threshold:
                 row.update(selected=False, filter_note_zh="置信度未达到门槛")
             elif row.get("selected") and row["symbol"] not in active:
                 row.update(selected=False, filter_note_zh="当前风控暂停新开仓" if not active else "已超出当前精选名额")
@@ -147,6 +180,28 @@ class IntelService:
             config = patch_config(self.store.config(), updates)
             self.store.write("config", config.model_dump(mode="json"))
             return config.public_view()
+
+    def _prune_dismissals(self, config):
+        now = self.clock()
+        active = {key: end for key, end in config.dismissed_news_ids.items() if end > now}
+        if active != config.dismissed_news_ids:
+            config.dismissed_news_ids = active
+            self.store.write("config", config.model_dump(mode="json"))
+
+    async def dismiss_news(self, alert_id, dismissed):
+        async with self.lock:
+            config = self.store.config()
+            now, snapshot = self.clock(), self.snapshot()
+            alert = next((r for r in self._context(snapshot, config, now)["black_swan_alerts"]["news_alerts"]
+                          if r["id"] == alert_id), None)
+            if not alert:
+                raise IntelServiceError(404, "新闻已过期或不存在")
+            if dismissed:
+                config.dismissed_news_ids[alert_id] = datetime.fromisoformat(alert["expires_at"]).timestamp()
+            else:
+                config.dismissed_news_ids.pop(alert_id, None)
+            self.store.write("config", config.model_dump(mode="json"))
+            return self._context(snapshot, config, now)["risk_gate"]
 
     async def set_preset(self, preset: Preset) -> dict:
         async with self.lock:
@@ -239,7 +294,7 @@ class IntelService:
         known_news = {row["id"] for row in before["news_alerts"]}
         if notifications.notify_on_black_swan:
             lines.extend(row["title"] for row in after["news_alerts"]
-                         if row["severity"] == "HIGH" and row["id"] not in known_news)
+                         if row["severity"] == "HIGH" and not row.get("dismissed") and row["id"] not in known_news)
         if notifications.notify_on_signal and full_scan and current["action_bias"] == "SIGNAL":
             lines.extend(f"{item['symbol']} {item['direction']}，置信度 {item['calibrated_confidence']:.0%}"
                          for item in current["top_candidates"])
@@ -268,6 +323,7 @@ class IntelService:
                     self._save_stablecoins(snapshot, prices, now, config)
                 else:
                     self._save_news(snapshot, alerts, degraded, now)
+                    self._prune_dismissals(config)
                 self.store.write("latest_snapshot", snapshot)
                 current = self._context(snapshot, config, self.clock())
             await self._notify_changes(http, config, previous, current)
@@ -315,13 +371,15 @@ class IntelService:
                     config = self.store.config()
                     # Keep the ranked pool so a threshold change takes effect on the current snapshot.
                     ranking = config.model_copy(update={"min_confidence_threshold": 0, "max_candidates": 10})
-                    candidates, universe = select_candidates(market.universe, factors, model, ranking, market.prices)
+                    candidates, universe = select_candidates(market.universe, factors, model, ranking, market.prices, include_reserves=True)
                     snapshot = self.snapshot()
                     observed_at = self.clock()
                     previous_context = self._context(snapshot, config, observed_at)
                     snapshot["technical"] = {r["symbol"]: technical_snapshot(market, r, market.daily.get(r["symbol"], []))
                                              for r in universe}
-                    snapshot.update(regime=regime, candidates=candidates, universe=universe,
+                    btc_bars = market.bars_4h.get(BTC, [])
+                    btc_return = (btc_bars[-1].close / btc_bars[-43].close - 1) * 100 if len(btc_bars) >= 43 else None
+                    snapshot.update(regime=regime, btc_7d_pct=btc_return, candidates=candidates, universe=universe,
                                     scanned_count=market.scanned_count, all_oi=market.all_oi,
                                     model_meta=model.metadata(), market_timestamp=market.market_timestamp,
                                     core_market_failed=market.core_market_failed, core_gaps=market.core_gaps,
@@ -332,6 +390,7 @@ class IntelService:
                         snapshot["scheduled_scan_at"] = now
                     self._save_stablecoins(snapshot, prices, now, config)
                     self._save_news(snapshot, *news, now)
+                    self._prune_dismissals(config)
                     context = self._context(snapshot, config, observed_at)
                     records = self.store.read("signals_ledger", [])
                     settle_records(records, market.prices, btc_hours, as_of, market.price_timestamps)
@@ -351,16 +410,19 @@ class IntelService:
         if not context["data_freshness_ok"] or BTC not in market.prices or not self._new_frame(history, as_of):
             return
         alerts = context["black_swan_alerts"]
-        external_halt = (context["global_regime"]["light"] == "RED"
-                         or context["macro_countdown"]["macro_blackout_active"]
-                         or alerts["stablecoin_status"]["status"] == "DEPEG"
-                         or any(row["severity"] == "HIGH" for row in alerts["news_alerts"]))
+        emergency_exit = (context["global_regime"]["light"] == "RED"
+                          or context["macro_countdown"]["macro_blackout_active"]
+                          or alerts["stablecoin_status"]["status"] == "DEPEG")
+        high_news = any(row["severity"] == "HIGH" and not row.get("dismissed") for row in alerts["news_alerts"])
         archive_prices = {symbol: price for symbol, price in market.prices.items()
                           if symbol in historical_symbols or symbol in factors or symbol == BTC}
         frame = {
             "timestamp": as_of, "regime": context["global_regime"]["state"], "prices": archive_prices, "universe": market.universe, "factors": factors,
             "intraday": market.intraday,
-            "halted": external_halt, "exposure_multiplier": 0.5 if context["risk_gate"]["caution_reasons"] else 1.0,
+            "halted": emergency_exit or high_news,
+            "emergency_exit": emergency_exit or (config.news_emergency_exit and high_news),
+            "exposure_multiplier": 0.5 if (context["global_regime"]["light"] == "YELLOW"
+                or alerts["stablecoin_status"]["status"] == "WARN") else 1.0,
             "selection_config": config.model_dump(include={"max_candidates", "min_confidence_threshold",
                                                           "correlation_dedup_threshold"}),
         }

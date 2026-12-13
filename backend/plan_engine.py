@@ -6,7 +6,7 @@ from uuid import uuid4
 import httpx
 
 from backend.integrations.store import atomic_write_json
-from backend.journal import Journal
+from backend.journal import Journal, rule_lesson
 from backend.plan_simulator import for_budget
 from backend.okx.models import Account, OrderRequest, TradingError
 from backend.risk import RiskViolation, TradePlan, validate_and_size_trade_plan
@@ -21,7 +21,8 @@ def emergency(raw):
     return (raw.get("global_regime", {}).get("light") == "RED"
             or raw.get("macro_countdown", {}).get("macro_blackout_active")
             or alerts.get("stablecoin_status", {}).get("status") == "DEPEG"
-            or any(a.get("severity") == "HIGH" for a in alerts.get("news_alerts", [])))
+            or bool(raw.get("news_emergency_exit") and any(
+                a.get("severity") == "HIGH" and not a.get("dismissed") for a in alerts.get("news_alerts", []))))
 
 
 class TradePlanEngine:
@@ -32,7 +33,8 @@ class TradePlanEngine:
         self.data = json.loads(self.path.read_text("utf8")) if self.path.exists() else {}
         self.state = self.data.setdefault(trading.mode, dict(control="RUNNING", plans=[], protected={}))
         self.plans = self.state["plans"]
-        self.journal = Journal(root / "trade_journal.json", trading.mode)
+        self.mode = trading.mode
+        self.journal = Journal(root / "trade_journal.json", trading.mode, self.enqueue_lesson)
         trading.trades = trading.risk.trades = self.journal.trades
         self.sync()
         for key, value in self.state.get("risk", {}).items():
@@ -143,7 +145,9 @@ class TradePlanEngine:
         if p.get("opened") and not any(r["plan_id"] == p["plan_id"] for r in self.t.trades):
             row = {k: p[k] for k in ("instrument", "plan_id", "strategy_type", "direction", "regime", "stress",
                                       "entry_price", "opened", "position_id", "closed_at", "exit_reason", "replay")}
-            row.update(votes=p.get("votes", []), model=p.get("model"), stop_reversal=False if reason == "hard_stop_loss" else None, net_pnl_usdt=None)
+            row.update(votes=p.get("votes", []), model=p.get("model"), external_shock=p.get("external_shock", False),
+                       max_risk_usdt=p.get("max_risk_usdt"), stop_reversal=False if reason == "hard_stop_loss" else None,
+                       net_pnl_usdt=None)
             self.settle(row, result)
             self.t.trades.append(row)
             self.t.risk.record_exit(reason in ("hard_stop_loss", "liquidation"), now)
@@ -151,13 +155,18 @@ class TradePlanEngine:
             self.t.alert(f"{s} 离场 {reason}，净损益 {row['net_pnl_usdt'] or '待结算'} USDT", "close")
         self.save()
 
-    @staticmethod
-    def settle(row, result):
+    def settle(self, row, result):
         row.update(result)
         if result:
             net = abs(D(result["net_pnl_usdt"]))
             for key in ("fees", "funding"):
                 row[key + "_pct_net"] = str(D(result[key + "_usdt"]) * 100 / net) if net else None
+            row["lesson"] = rule_lesson(row)
+            self.enqueue_lesson(row)
+
+    def enqueue_lesson(self, row):
+        if self.t.runtime:
+            self.t.runtime.lessons.put_nowait((self.mode, row["plan_id"], dict(row)))
 
     @staticmethod
     def cancel_legs(p):
@@ -492,7 +501,7 @@ class TradePlanEngine:
     def adopt(self, p, pos):
         p.update(status="ACTIVE", position_id=pos.position_id, entry_price=str(pos.entry_price))
         if not p.get("opened"):
-            p.update(opened=time.time(), best=str(pos.entry_price))
+            p.update(opened=time.time(), best=str(pos.entry_price), max_risk_usdt=p["budget_preview"]["max_loss_usdt"])
             self.t.alert(f"{pos.instrument} 已入场，{pos.side} {pos.contracts} 张", "open")
         self.save()
 
@@ -530,6 +539,10 @@ class TradePlanEngine:
                 return
         pos = t.account.positions.get(s)
         if p.get("opened") and (not pos or pos.position_id != p["position_id"] or pos.side != p["direction"]):
+            alerts = raw.get("black_swan_alerts", {})
+            if (alerts.get("stablecoin_status", {}).get("status") == "DEPEG" or any(
+                    a.get("severity") == "HIGH" and not a.get("dismissed") for a in alerts.get("news_alerts", []))):
+                p["external_shock"] = True
             reason = p.get("exit_reason")
             if not reason and p.get("algo_id") and await self.ex.stop_filled(s, p["algo_id"]):
                 reason = "breakeven" if p.get("breakeven_protected") else "hard_stop_loss"
@@ -579,6 +592,13 @@ class TradePlanEngine:
                   pos.unrealized_pnl_usdt <= pos.costs + mark * pos.base_size * pos.taker_fee):
                 reason = "time_stop"
             lock = t.risk.profit_locked and pos.unrealized_pnl_usdt > pos.costs
+            at_first = sign * (mark - D(triggers["take_profit_partial"])) >= 0
+            single = p["budget_preview"].get("single_exit_fallback")
+            if single and at_first and not p.get("trail_active"):
+                p.update(trail_active=True, best=str(mark))
+                self.cancel_legs(p)
+                remaining = False
+                self.save()
             if p["status"] == "PARTIAL_TP" or p.get("trail_active") or lock:
                 if sign * (mark - D(p["best"])) > 0:
                     p["best"] = str(mark)
@@ -599,11 +619,11 @@ class TradePlanEngine:
                 if await self.send(p, "exit", pos, pos.contracts) and s not in t.account.positions:
                     await self.finish(p, reason)
                 return
-            if p["status"] == "ACTIVE" and sign * (mark - D(triggers["take_profit_partial"])) >= 0:
+            if p["status"] == "ACTIVE" and at_first and not single:
                 spec = await self.ex.rules(s)
                 p.setdefault("tp1_target", str(spec.contracts(pos.base_size * D(triggers["partial_fraction"]))))
                 qty = min(pos.contracts, D(p["tp1_target"]) - D(p.get("tp1_filled", 0)))
-                if qty >= spec.minimum_size:
+                if min(qty, pos.contracts - qty) >= spec.minimum_size:
                     if not await self.send(p, "tp1", pos, qty):
                         return
                     pos = t.account.positions.get(s)

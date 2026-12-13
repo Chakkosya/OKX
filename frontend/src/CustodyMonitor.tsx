@@ -1,4 +1,4 @@
-import {coin,number,percent,tone,type Account,type Journal,type Decision,type Monitor,type Plan} from './types'
+import {translateStrategy,coin,number,percent,tone,type Account,type Journal,type Decision,type Monitor,type Plan} from './types'
 
 function time(ts?:string|number) {
   return ts ? new Date(typeof ts === 'number' ? ts * 1000 : ts).toLocaleString('zh-CN',{month:'numeric',day:'numeric',hour:'2-digit',minute:'2-digit',second:'2-digit'}) : '暂无'
@@ -6,6 +6,7 @@ function time(ts?:string|number) {
 
 export function CustodyMonitor({data:m, account, decisions, plans}:{data?: Monitor;account?:Account;decisions:Decision[];plans:Plan[]}) {
   if (!m?.models || !account) return null
+  const progress = m.onboarding_progress
   const usage = m.modal
   const portfolio = m.portfolio
   const cap = Number(account.risk.max_portfolio_risk_pct)
@@ -19,6 +20,16 @@ export function CustodyMonitor({data:m, account, decisions, plans}:{data?: Monit
     m.wake.pending?.length ? '待评估 · '+m.wake.pending.join('、') :
     m.gate?.halt_reasons?.length ? '等待风险闸门放行' : '等待新候选、灯色切换、关键价位、放量或冷却结束'
   return <div className="custody">
+    {progress && (account.mode==='paper' || account.mode==='shadow') && <details className="passport">
+      <summary>新手三步实盘通行证 · {Number(progress.paper_settled>0)+Number(progress.shadow_ready)+Number(progress.live)} / 3</summary>
+      <div className="pulse">
+        <div><strong>01　Paper 演练</strong><small>完成 {progress.paper_settled} 笔结算</small>
+          <progress value={Math.min(1,progress.paper_settled)} max={1}/></div>
+        <div><strong>02　Shadow 连续验证</strong><small>{number(progress.shadow_continuous_seconds/86400,2)} / 7 天 · {progress.shadow_settled} / 2 笔结算</small>
+          <progress value={Math.min(1,progress.shadow_continuous_seconds/604800,progress.shadow_settled/2)} max={1}/></div>
+        <div><strong>03　小资金实盘</strong><small>需手动双确认，达标不会自动切换通道</small>
+          <progress value={Number(progress.live)} max={1}/></div>
+      </div></details>}
     <div className="pulse">
       <div><small>全市场扫描</small><strong>{m.scanned || '—'} <small>个合约</small></strong></div>
       <div><small>观察 / 精选</small><strong>{m.universe} / {m.candidates.length}</strong></div>
@@ -59,8 +70,8 @@ export function CustodyMonitor({data:m, account, decisions, plans}:{data?: Monit
       {!!m.degraded?.length && <p className="yellow">数据源降级 · {m.degraded.join('、')}</p>}
       {plans.filter(p => p.cancel_reason).slice(0,5).map(p => <p key={p.plan_id}>{coin(p.instrument)} · {p.cancel_reason}</p>)}
       {decisions.slice(0,10).map((r,i) => <p className="event-line" key={i}>
-        <small>{time(r.created_at)}　{r.model} {r.failover && '· 已切备用'}　{r.instruction}</small><br/>{r.summary}
-        {r.votes.filter(v => !v.approve).map((v,j) => <span className="yellow" key={j}>　{v.model} 反对 · {v.reason}</span>)}
+        <small>{time(r.created_at)}　{r.model} {r.failover && '· 已切备用'}　{r.instruction}</small><br/>{translateStrategy(r.summary)}
+        {r.votes.filter(v => !v.approve).map((v,j) => <span className="yellow" key={j}>　{v.model} {v.abstain?'弃权':'反对'} · {v.reason}</span>)}
       </p>)}
     </details>
   </div>
@@ -73,7 +84,7 @@ export function Attribution({journal}:{journal?:Journal}) {
     <div className="table-wrap"><table>
       <thead><tr>{['分类','笔数','胜率','预计 EV','净损益','手续费','资金费','扫损反转','仓位系数'].map(v=><th key={v}>{v}</th>)}</tr></thead>
       <tbody>{report.groups.map(g => <tr key={g.kind+g.name}>
-        <td>{g.name}</td><td>{g.count}</td><td>{percent(g.wins/g.count)}</td>
+        <td>{translateStrategy(g.name)}</td><td>{g.count}</td><td>{percent(g.wins/g.count)}</td>
         <td>{number(g.forecast)}</td><td className={tone(g.net)}>{number(g.net)}</td>
         <td>{number(g.fees)}</td><td>{number(g.funding)}</td><td>{g.reversals}</td><td>{g.factor || '—'}</td>
       </tr>)}</tbody>

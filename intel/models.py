@@ -308,7 +308,10 @@ def historical_examples(market: Market, as_of: float) -> list[Example]:
 
 
 def select_candidates(rows: list[dict], factors: dict, model: Calibrator, config: IntelConfig,
-                      prices: dict[str, float] | None = None) -> tuple[list[dict], list[dict]]:
+                      prices: dict[str, float] | None = None, *, include_reserves=False) -> tuple[list[dict], list[dict]]:
+    if config.majors_only:
+        rows = [r for r in rows if r["symbol"] in config.major_symbols
+                and r["avg_daily_volume_musd"] >= config.min_avg_daily_volume_musd]
     ranked = []
     for row in rows:
         symbol = row["symbol"]
@@ -321,26 +324,28 @@ def select_candidates(rows: list[dict], factors: dict, model: Calibrator, config
                              "direction": None, "composite_score": None, "calibrated_confidence": None,
                              "metrics": factors[row["symbol"]]["metrics"] if row["symbol"] in factors else None}
              for row in rows}
-    picks = []
+    picks, reserves = [], []
     for confidence, composite, symbol in ranked:
         factor = factors[symbol]
         metrics = factor["metrics"]
         direction = factor["direction"]
         view = views[symbol]
         view.update(direction=direction, composite_score=round(composite * 100, 2),
-                    calibrated_confidence=round(confidence, 6), metrics=metrics)
+                    calibrated_confidence=round(confidence, 6), metrics=metrics, change_7d_pct=factor["trend_pct"])
         if confidence < config.min_confidence_threshold:
             view["filter_note_zh"] = "置信度未达到门槛"
             continue
-        if len(picks) == config.max_candidates:
+        reserve = len(picks) >= config.max_candidates
+        if reserve:
             view["filter_note_zh"] = "排名暂未进入精选名额"
-            continue
-        if picks:
+        elif picks:
             first = picks[0]["symbol"]
             corr = pearson(factor["returns"], factors[first]["returns"])
             if corr > config.correlation_dedup_threshold:
                 view["filter_note_zh"] = f"与 {first} 同步程度较高（相关系数 {corr:.2f}），已去重"
-                continue
+                reserve = True
+        if reserve and not include_reserves:
+            continue
         price = factor["price"] if prices is None else prices[symbol]
         offset = min(0.95, 2 * metrics["atr_pct_4h"] / 100)
         invalidation = price * (1 - offset if direction == "LONG" else 1 + offset)
@@ -348,10 +353,14 @@ def select_candidates(rows: list[dict], factors: dict, model: Calibrator, config
                    f"近 7 日自身涨跌幅为 {factor['trend_pct']:+.2f}%"]
         if metrics["funding_rate_pct"] is not None:
             reasons.append(f"资金费率 {metrics['funding_rate_pct']:+.4f}%，可参考当前合约拥挤程度")
-        picks.append({"symbol": symbol, "direction": direction, "calibrated_confidence": view["calibrated_confidence"],
+        target = reserves if reserve else picks
+        target.append({"symbol": symbol, "direction": direction, "calibrated_confidence": view["calibrated_confidence"],
                       "composite_score": view["composite_score"], "reference_price": price,
                       "invalidation": {"price": invalidation, "rule_zh": "以 4 小时平均真实波幅的两倍估算失效位"},
                       "reasons_zh": reasons, "volatility_advice_zh": "波动偏大，考虑缩小仓位" if offset >= 0.04
                       else "按失效位预先设定可承受亏损", "metrics": metrics})
-        view.update(selected=True, filter_note_zh="入选精选")
-    return picks, list(views.values())
+        if reserve:
+            reserves[-1]["reserve"] = True
+        else:
+            view.update(selected=True, filter_note_zh="入选精选")
+    return picks + reserves, list(views.values())

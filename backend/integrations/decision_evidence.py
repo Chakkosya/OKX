@@ -43,9 +43,10 @@ def explain(snapshot):
     stable = alerts.get("stablecoin_status", {})
     if stable.get("status") == "DEPEG":
         reasons.append(f"稳定币偏离触发停开，USDT {stable.get('usdt_price')}，USDC {stable.get('usdc_price')}")
-    news = [r for r in alerts.get("news_alerts", []) if r.get("severity") == "HIGH"]
+    news = [r for r in alerts.get("news_alerts", []) if r.get("severity") == "HIGH" and not r.get("dismissed")]
     if news:
-        reasons.append(f"近 24 小时命中 {len(news)} 条高危新闻规则，暂停开仓")
+        reasons.append(f"新闻静默窗口内命中 {len(news)} 条高危新闻规则，暂停开仓")
+    fallback = [r for r in snapshot.get("top_candidates", []) if r.get("fallback_candidate")]
     comparison = {}
     for row in ranked[:5]:
         symbol = row["symbol"]
@@ -71,7 +72,9 @@ def explain(snapshot):
             support, resistance = feature.get("support_7d"), feature.get("resistance_7d")
             if support and resistance:
                 parts.append(f"7 日支撑 {support}，阻力 {resistance}")
-        if row.get("filter_note_zh") and not row.get("selected"):
+        if row.get("fallback_candidate"):
+            parts.insert(0, "保底入围")
+        elif row.get("filter_note_zh") and not row.get("selected"):
             parts.append(row["filter_note_zh"])
         comparison[symbol] = " · ".join(parts)
     if not pool:
@@ -92,14 +95,108 @@ def explain(snapshot):
             aligned = (rs > 0 and leading["direction"] == "LONG") or (rs < 0 and leading["direction"] == "SHORT")
             reasons.append(f"{leading['symbol']} 的方向与相对 BTC 强弱" +
                            ("一致" if aligned else "未形成共振，需观察相对走势能否确认方向"))
-        if threshold is not None and leading["calibrated_confidence"] < threshold:
+        if fallback:
+            reasons.append(f"保底入围 {len(fallback)} 个，仍须通过压测与风险校验")
+        elif threshold is not None and leading["calibrated_confidence"] < threshold:
             reasons.append("当前最高分仍不足以进入压测，等待置信度改善")
         elif not gate.get("allow_new_entries"):
             reasons.append("已有标的过线，需等待市场风险限制解除")
     if not gate.get("allow_new_entries") and not reasons:
         reasons.extend(gate.get("halt_reasons", []))
-    return dict(market_diagnosis="。".join(reasons), candidate_comparison=comparison,
+    return dict(fallback_candidates=fallback, age_seconds=snapshot.get("data_age_seconds"),
+                market_macro_view=snapshot.get("market_macro_view"), cautions=gate.get("caution_reasons", []),
+                market_diagnosis="。".join(reasons), candidate_comparison=comparison,
                 news=[{k: n.get(k) for k in ("title", "source", "published_at", "matched_keywords")} for n in news[:5]],
                 timestamp=snapshot.get("timestamp"), scanned=snapshot.get("scanned_count"), fresh=bool(fresh),
                 threshold=threshold, qualified=len(snapshot.get("top_candidates", [])), universe=len(pool),
                 remaining_blocks=gate.get("halt_reasons", []), degraded=snapshot.get("degraded_sources", []))
+
+
+OUTCOMES = {
+    "plan_created": "剧本已创建", "rule_blocked": "规则拦截", "no_candidates": "无候选",
+    "ai_hold": "主动观望", "stress_rejected": "压测未通过", "vote_rejected": "评审未通过",
+    "downgraded": "异常降级", "review_hold": "复评维持", "review_adjusted": "复评调整",
+}
+
+
+def classification(row):
+    if row.get("outcome"):
+        return row["outcome"]
+    if row.get("downgraded"):
+        return "downgraded"
+    if row.get("source") == "review":
+        return "review_hold" if row.get("action") == "hold" else "review_adjusted"
+    if row.get("proposal_id"):
+        return "plan_created"
+    evidence = row.get("evidence", {})
+    if not evidence.get("fresh", True) or evidence.get("remaining_blocks"):
+        return "rule_blocked"
+    if evidence.get("qualified") == 0:
+        return "no_candidates"
+    attempts = [step["result"] for step in row.get("tools", []) if step["tool"] == "simulate_trade_plan"]
+    return "stress_rejected" if attempts and not any(r.get("eligible") for r in attempts) else "ai_hold"
+
+
+def decision_funnel(row):
+    evidence = row.get("evidence", {})
+    outcome = classification(row)
+    review = row.get("source") == "review"
+    tools = row.get("tools", [])
+    compares = [step for step in tools if step["tool"] == "compare_candidates" and isinstance(step["result"], list)]
+    attempts = [step["result"] for step in tools if step["tool"] == "simulate_trade_plan" and "eligible" in step["result"]]
+    passed = sum(bool(a["eligible"]) for a in attempts)
+    votes = row.get("votes", [])
+    valid = [v for v in votes if not v.get("abstain")]
+    approved = sum(v["approve"] for v in valid)
+    blocks = evidence.get("remaining_blocks", [])
+    fresh = evidence.get("fresh")
+    age = evidence.get("age_seconds")
+    fallback = evidence.get("fallback_candidates", [])
+    count = evidence.get("qualified", 0)
+    steps = []
+
+    def add(name, status, note):
+        steps.append(dict(name=name, status=status, note=note))
+
+    add("行情新鲜度", "block" if fresh is False or row.get("stage") == "刷新行情" else
+        "pass" if fresh else "skip",
+        f"行情年龄 {age} 秒" if age is not None else "行情就绪" if fresh else "未取得有效行情")
+    gate_failed = blocks and outcome != "no_candidates"
+    add("风险闸门", "skip" if not fresh else "block" if gate_failed else "warn" if evidence.get("cautions") else "pass",
+        "、".join(blocks if gate_failed else evidence.get("cautions", [])) or ("允许评估" if fresh else "等待行情"))
+    add("候选筛选", "skip" if review or not fresh or gate_failed else "warn" if fallback else
+        "block" if outcome == "no_candidates" or not count else "pass",
+        "持仓复评" if review else f"观察 {evidence.get('universe', 0)} 个，入围 {count} 个，保底 {len(fallback)} 个")
+    add("AI 对比", "skip" if review else "pass" if compares else "warn" if row.get("model_called") else "skip",
+        f"比较 {len(compares[-1]['result'])} 个标的" if compares else "未执行候选对比")
+    add("压测与风控", "block" if outcome == "stress_rejected" or outcome == "rule_blocked" and attempts else "pass" if passed else "block" if attempts else "skip",
+        f"{len(attempts)} 次压测，{passed} 次通过" + (f" · {attempts[-1]['rejected']}" if attempts and not passed else ""))
+    add("多模型表决", "block" if outcome == "vote_rejected" else "skip" if not votes else
+        "warn" if len(valid) < len(votes) else "pass",
+        f"赞成 {approved}/{len(valid)}，弃权 {len(votes) - len(valid)}" if votes else "未发起表决")
+    add("剧本状态", "pass" if outcome in ("plan_created", "review_adjusted", "review_hold") else
+        "warn" if outcome in ("ai_hold", "downgraded") else "block", OUTCOMES[outcome])
+    return steps
+
+
+def review_snapshot(t, plan):
+    symbol = plan["instrument"]
+    pos = t.account.positions.get(symbol) if t.account else None
+    if not pos:
+        return {}
+    feature = t.raw.get("technical", {}).get(symbol, {})
+    entry = plan.get("entry_feature", {})
+    btc = t.marks.get("BTC-USDT-SWAP")
+    ema = (feature.get("h4") or {}).get("ema20")
+    change = pos.sign * (pos.mark_price / pos.entry_price - 1) * 100
+    high = max(change, D(plan.get("peak_change", 0)) * 100)
+
+    def delta(k):
+        a, b = feature.get(k), entry.get(k)
+        return str(D(str(a)) - D(str(b))) if None not in (a, b) else None
+
+    return dict(entry_price=str(pos.entry_price), mark_price=str(pos.mark_price), pnl_pct=str(change),
+                peak_pnl_pct=str(high), drawdown_pct=str(high - change),
+                btc_5m_pct=str((btc / D(plan["btc_ref"]) - 1) * 100) if btc and plan.get("btc_ref") else None,
+                funding_delta_pct=delta("funding_rate_pct"), rs_7d_delta_pct=delta("rs_vs_btc_7d"),
+                ema20_4h=ema, ema20_distance_pct=str((pos.mark_price / D(ema) - 1) * 100) if ema else None)

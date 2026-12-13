@@ -8,9 +8,9 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from backend.integrations.store import atomic_write_json
 from backend.okx.models import Account, Direction, InstrumentRules, Money, TradingError, ZERO, liquidation
-from intel.universe import BTC, whitelist
+from backend.journal import category, risk_return, underperforming
+from intel.universe import BTC, MAJORS, whitelist
 
-MAJORS = {BTC, "ETH-USDT-SWAP"}
 Strategy = Literal["relative_strength_breakout", "left_rebound", "right_confirmation", "trend_pullback", "range_swing"]
 
 
@@ -35,6 +35,9 @@ class Limits(BaseModel):
     max_entry_slippage_bps: D = Field(D(20), gt=0, le=200)
     profit_lock_trigger_pct: D = Field(D(0), ge=0, le=100)
     profit_giveback_pct: D = Field(D(50), gt=0, le=100)
+    min_net_rr: D = Field(D("1.5"), ge=D("1.2"), le=5)
+    max_hit_sl_prob: D = Field(D(".70"), ge=D(".30"), le=D(".80"))
+    require_positive_ev: bool = True
     cooldown_minutes: int = Field(60, ge=1, le=10080)
 
 
@@ -91,9 +94,24 @@ class TradePlan(Strict):
     post_entry_triggers: Triggers
 
 
-def stress_ok(stats):
-    return (D(str(stats["tail_liquidation_prob"])) <= D(".01")
-            and D(str(stats["expected_value_usdt"])) > 0 and D(str(stats["hit_sl_prob"])) <= D(".7"))
+def check(checks, name, actual, limit, operator, *, required=True):
+    actual, limit = D(str(actual)), D(str(limit))
+    passed = not required or {"≤": actual <= limit, "≥": actual >= limit, ">": actual > limit, "<": actual < limit}[operator]
+    note = f"要求 {operator} {limit}" if required else "仅供参考，当前画像不要求正期望"
+    if not passed:
+        note += f"，差距 {abs(actual - limit):.6g}" if actual != limit else "，不能等于边界"
+    if checks is not None:
+        checks.append(dict(name=name, actual=str(actual), limit=str(limit), passed=passed, note=note))
+    return passed
+
+
+def stress_ok(stats, limits=None, checks=None):
+    limits = limits or Limits()
+    return all((
+        check(checks, "强平尾险", stats["tail_liquidation_prob"], ".01", "≤"),
+        check(checks, "扫损概率", stats["hit_sl_prob"], limits.max_hit_sl_prob, "≤"),
+        check(checks, "净期望 USDT", stats["expected_value_usdt"], 0, ">", required=limits.require_positive_ev),
+    ))
 
 
 def leverage_cap(symbol, light, atr_pct, limits):
@@ -155,7 +173,18 @@ def portfolio(active, technical):
 
 
 def validate_and_size_trade_plan(plan: TradePlan, *, rules: InstrumentRules, account: Account, context: dict,
-                                 active: list, stress: dict, risk, feature: dict):
+                                 active: list, stress: dict, risk, feature: dict, checks=None):
+    if not stress_ok(stress, risk.limits, checks):
+        raise RiskViolation("压力测试未通过，尾险、期望收益或扫损率超限")
+    preview = size_trade_plan(plan, rules=rules, account=account, context=context, active=active,
+                              risk=risk, feature=feature, checks=checks)
+    if "single_exit_fallback" in stress and stress["single_exit_fallback"] != preview["single_exit_fallback"]:
+        raise RiskViolation("仓位分批条件已变化，请按实际退出方式重新压测")
+    return preview
+
+
+def size_trade_plan(plan: TradePlan, *, rules: InstrumentRules, account: Account, context: dict,
+                    active: list, risk, feature: dict, checks=None):
     risk.ensure_running()
     limits = risk.limits
     symbol = plan.instrument
@@ -175,16 +204,16 @@ def validate_and_size_trade_plan(plan: TradePlan, *, rules: InstrumentRules, acc
     if feature.get("atr_pct_4h") is None or feature.get("funding_rate_pct") is None or not feature.get("funding_interval_hours"):
         raise RiskViolation("缺少波动率或资金费率")
     cap = leverage_cap(symbol, light, D(str(feature["atr_pct_4h"])), limits)
-    if plan.leverage > cap or (plan.strategy_type == "left_rebound" and plan.leverage > 1):
+    if plan.strategy_type == "left_rebound":
+        cap = 1
+    if not check(checks, "杠杆倍数", plan.leverage, cap, "≤"):
         raise RiskViolation(f"杠杆超限，当前最高 {cap} 倍，左侧反弹限 1 倍")
-    if not stress_ok(stress):
-        raise RiskViolation("压力测试未通过，尾险、期望收益或扫损率超限")
-    if plan.max_risk_pct_equity > limits.max_risk_pct_equity:
+    if not check(checks, "单笔风险 %", plan.max_risk_pct_equity, limits.max_risk_pct_equity, "≤"):
         raise RiskViolation("单笔风险超限")
     factor = min(D(1), D(str(gate.get("suggested_exposure_multiplier", 1))))
     budget = account.equity * plan.max_risk_pct_equity / 100
     reduced = risk.loss_streak >= 2 or plan.strategy_type == "left_rebound" or risk.profit_locked
-    factor *= risk.strategy_factor(plan.strategy_type, context["global_regime"].get("state"))
+    factor *= risk.strategy_factor(plan.strategy_type, context["global_regime"].get("state"), category(symbol))
     t = plan.post_entry_triggers
     sl, tp1, tp2 = plan.hard_stop_loss, t.take_profit_partial, t.take_profit_final
     sign = 1 if plan.direction == "long" else -1
@@ -196,6 +225,8 @@ def validate_and_size_trade_plan(plan: TradePlan, *, rules: InstrumentRules, acc
     total = sum(e.weight for e in plan.entries)
     loss = reward = notional = contracts = ZERO
     entries = []
+    legs = []
+    single = False
     for entry in plan.entries:
         px = entry.price
         if px % rules.tick or (entry.trigger_price and (entry.trigger_price % rules.tick or
@@ -205,21 +236,33 @@ def validate_and_size_trade_plan(plan: TradePlan, *, rules: InstrumentRules, acc
             raise RiskViolation("止损、止盈或撤单方向错误")
         liq = liquidation(px, plan.direction, plan.leverage)
         buffer = D(".3") if symbol in MAJORS else D(".4")
-        if sign * (sl - liq) < abs(px - liq) * buffer:
+        if not check(checks, "强平缓冲", sign * (sl - liq) / abs(px - liq), buffer, "≥"):
             raise RiskViolation("强平安全缓冲不足")
         cost = px * funding + rules.taker_fee * px
         risk_per_base = abs(px - sl) + cost + sl * rules.taker_fee
-        exit_px = t.partial_fraction * tp1 + (1 - t.partial_fraction) * tp2
+        allocated = budget * entry.weight / total * factor / (2 if reduced else 1)
+        qty = rules.contracts(min(allocated / risk_per_base, limits.max_order_notional_usdt / px * factor / (2 if reduced else 1)))
+        if not check(checks, "最小下单张数", qty, rules.minimum_size, "≥"):
+            minimum = rules.base(rules.minimum_size)
+            gap = max(ZERO, minimum * risk_per_base - allocated)
+            raise RiskViolation(f"张数不足，最少 {rules.minimum_size} 张，所需保证金 {minimum * px / plan.leverage:.6g} USDT，"
+                                f"风险预算缺口 {gap:.6g} USDT，最小名义金额 {minimum * px:.6g} USDT")
+        legs.append((entry, qty, cost, risk_per_base))
+        single |= qty < 2 * rules.minimum_size
+    for entry, qty, cost, risk_per_base in legs:
+        px = entry.price
+        if single:
+            exit_px = tp2
+        else:
+            step = rules.lot * t.partial_fraction.as_integer_ratio()[1]
+            split = qty // step * step
+            if min(split * t.partial_fraction, split * (1 - t.partial_fraction)) < rules.minimum_size:
+                raise RiskViolation("分批比例不足以满足最小张数，请调整止盈比例")
+            qty = split
+            exit_px = t.partial_fraction * tp1 + (1 - t.partial_fraction) * tp2
         profit = sign * (exit_px - px) - cost - exit_px * rules.taker_fee
-        if profit < D("1.5") * risk_per_base:
-            raise RiskViolation("扣费净盈亏比低于 1.5")
-        amount = min(budget * entry.weight / total / risk_per_base, limits.max_order_notional_usdt / px)
-        qty = rules.contracts(amount * factor)
-        step = rules.lot * t.partial_fraction.as_integer_ratio()[1]
-        qty = qty // (step * (2 if reduced else 1)) * step
-        partial = qty * t.partial_fraction
-        if min(partial, qty - partial) < rules.minimum_size:
-            raise RiskViolation("张数不足以执行分批止盈")
+        if not check(checks, "扣费净盈亏比", profit / risk_per_base, limits.min_net_rr, "≥"):
+            raise RiskViolation(f"扣费净盈亏比 {profit / risk_per_base:.3f} 低于 {limits.min_net_rr}")
         base = rules.base(qty)
         contracts += qty
         notional += base * px
@@ -227,16 +270,19 @@ def validate_and_size_trade_plan(plan: TradePlan, *, rules: InstrumentRules, acc
         reward += base * profit
         entries.append({**entry.model_dump(mode="json"), "contracts": str(qty), "base_size": str(base)})
     previous = [row["budget_preview"] for row in active]
-    if loss + sum(D(p["max_loss_usdt"]) for p in previous) > account.equity * limits.max_portfolio_risk_pct / 100:
+    combined_loss = loss + sum(D(p["max_loss_usdt"]) for p in previous)
+    if not check(checks, "组合风险 USDT", combined_loss, account.equity * limits.max_portfolio_risk_pct / 100, "≤"):
         raise RiskViolation("组合总风险超限")
-    if notional + sum(D(p["notional_usdt"]) for p in previous) > limits.max_total_exposure_usdt:
+    gross = notional + sum(D(p["notional_usdt"]) for p in previous)
+    if not check(checks, "总敞口 USDT", gross, limits.max_total_exposure_usdt, "≤"):
         raise RiskViolation("总敞口超限")
     margin = notional / plan.leverage
     reserved = sum(max(ZERO, D(row["budget_preview"]["margin_usdt"]) -
                        (account.positions[row["instrument"]].margin_usdt if row["instrument"] in account.positions else ZERO))
                    for row in active)
-    if margin + notional * rules.taker_fee + reserved > account.cash:
-        raise RiskViolation("可用保证金不足")
+    needed = margin + notional * rules.taker_fee + reserved
+    if not check(checks, "保证金及手续费 USDT", needed, account.cash, "≤"):
+        raise RiskViolation(f"可用保证金不足，需 {needed:.6g} USDT，缺口 {needed - account.cash:.6g} USDT")
     avg = notional / rules.base(contracts)
     preview = {"instrument": symbol, "direction": plan.direction, "leverage": plan.leverage, "entries": entries,
             "contracts": str(contracts), "base_size": str(rules.base(contracts)), "entry_price": str(avg),
@@ -244,10 +290,13 @@ def validate_and_size_trade_plan(plan: TradePlan, *, rules: InstrumentRules, acc
             "notional_usdt": str(notional), "funding_usdt": str(notional * funding),
             "liquidation_price": str(liquidation(avg, plan.direction, plan.leverage))}
 
+    preview["single_exit_fallback"] = single
+    if single:
+        preview["single_exit_reason"] = "合法张数不足以分批止盈，跳过第一档，按最终目标、移动止盈或止损全平"
     combined = portfolio([*active, dict(instrument=symbol, budget_preview=preview)], context.get("technical", {}))
-    if D(combined["alt_risk_usdt"]) > account.equity * limits.max_alt_risk_pct / 100:
+    if not check(checks, "其他币风险 USDT", combined["alt_risk_usdt"], account.equity * limits.max_alt_risk_pct / 100, "≤"):
         raise RiskViolation("山寨币合计风险超限")
-    if any(D(x["exposure_correlation"]) >= limits.max_correlation for x in combined["pairs"]):
+    if any(not check(checks, "同向相关性", x["exposure_correlation"], limits.max_correlation, "<") for x in combined["pairs"]):
         raise RiskViolation("同向相关性过高")
     preview["portfolio"] = combined
     return preview
@@ -275,10 +324,13 @@ class RiskManager:
         threshold = self.limits.profit_lock_trigger_pct
         return bool(threshold and self.opening_equity and self.profit_peak >= self.opening_equity * threshold / 100)
 
-    def strategy_factor(self, strategy, regime):
-        pnl = [D(r["net_pnl_usdt"]) for r in self.trades if r["strategy_type"] == strategy
-               and r["regime"] == regime and r.get("net_pnl_usdt") is not None][-30:]
-        if len(pnl) >= 20 and sum(pnl[:-10]) < 0 and sum(pnl[-10:]) < 0:
+    def strategy_factor(self, strategy, regime, group=None):
+        rows = [r for r in self.trades if r["strategy_type"] == strategy and r["regime"] == regime
+                and r.get("net_pnl_usdt") is not None and
+                (not group or not r.get("instrument") or category(r["instrument"]) == group)][-30:]
+        values = [v for r in rows if (v := risk_return(r)) is not None]
+        pnl = [D(r["net_pnl_usdt"]) for r in rows]
+        if underperforming(values) or (len(pnl) >= 20 and sum(pnl[:-10]) < 0 and sum(pnl[-10:]) < 0):
             return D(".5")
         return D(1)
 

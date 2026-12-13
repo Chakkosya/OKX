@@ -1,5 +1,7 @@
 import asyncio
 import json
+import os
+from datetime import datetime
 import logging
 import time
 import traceback
@@ -8,27 +10,28 @@ from collections import Counter
 from contextlib import asynccontextmanager
 from dataclasses import asdict
 from decimal import Decimal as D
-from statistics import mean
 from typing import Literal
 
 from pydantic import Field
 
 from backend import plan_simulator as simulator
-from backend.integrations.ai_engine import AiEngine
-from backend.integrations.decision_evidence import explain
-from backend.integrations.store import IntegrationStore, atomic_write_json
+from backend.integrations.ai_engine import AiEngine, _sanitize_detail
+from backend.integrations.decision_evidence import OUTCOMES, classification, decision_funnel, explain, review_snapshot
+from backend.integrations.store import IntegrationStore, atomic_write_json, trading_profile
 from backend.okx.models import Direction, Money, TradingError
+from backend.integrations.memory_engine import (INDEPENDENT, OBJECTIVE, MemoryEngine, decision_memory,
+                                                snapshot, watch_candidate)
+from backend.journal import voter_stats
 from backend.modal_usage import ModalUsage
-from backend.risk import (MAJORS, Entry, RiskViolation, Strategy, Strict, TradePlan, leverage_cap,
-                          portfolio, validate_and_size_trade_plan)
+from backend.risk import (Entry, RiskViolation, Strategy, Strict, TradePlan, check, leverage_cap,
+                          portfolio, size_trade_plan, stress_ok, validate_and_size_trade_plan)
 from backend.trading import TradingService
 from intel.config import IntelStore, utc_iso
 from intel.universe import BTC, whitelist
 
 
 log = logging.getLogger("uvicorn.error")
-DEFAULT_STRATEGY_PROMPT = """优先比较流动性、相对 BTC 强弱、资金费和实际风险预算。分别说明支持与反对交易的证据。
-对最有潜力的候选给出具体价格、失效条件和可重新评估的信号。观望时说明数据缺口、风险或盈亏比的具体限制。"""
+DEFAULT_STRATEGY_PROMPT = trading_profile("balanced")["strategy_prompt"]
 
 
 class ModelUnavailable(TradingError):
@@ -36,7 +39,7 @@ class ModelUnavailable(TradingError):
 
 
 class Comparison(Strict):
-    symbols: list[str]
+    symbols: list[str] = Field(default_factory=list)
 
 
 class Simulation(Strict):
@@ -86,7 +89,17 @@ class Adjustment(Strict):
     trailing_pct: D | None = Field(None, gt=0, lt=100)
 
 
+class PlainBrief(Strict):
+    big_picture: str
+    why_this_coin: str
+    battle_plan: str
+    risk_reward_plain: str
+    lesson_takeaway: str
+
+
 class Analysis(Strict):
+    re_evaluate_trigger: str | None = None
+    plain_brief: PlainBrief | None = None
     market_diagnosis: str = Field(min_length=1)
     candidate_comparison: dict[str, str]
     bull_case: str = Field(min_length=1)
@@ -109,7 +122,16 @@ class Tool(Strict):
     args: dict
 
 
-SYSTEM_PROMPT = """你负责逐仓 USDT 永续合约全市场选币。每轮只输出一个 JSON 对象，最多五轮（含最终决策）。
+SYSTEM_PROMPT = INDEPENDENT + OBJECTIVE + """记忆只供对照，不能代替实时证据和硬性校验。
+只根据当前候选测算表判断，已有 ranking 表示已完成比较，remaining 是剩余输出次数，最后一次必须输出最终决策。
+你负责逐仓 USDT 永续合约全市场选币。每轮只输出一个 JSON 对象，最多七轮（含最终决策）。
+最多压测三个不同标的，每币最多两次。第一次未通过时查看 checks 的差距，调整入场、止损、目标或杠杆重测。
+仓位和硬风控由代码执行。先读 market_macro_view 的广度、轮动、拥挤度，再看 mtf_alignment。
+优先顺日线趋势等 4H 回踩，避免日线空头追高、抄底。保底候选也要比较并压测。符合大周期、有优势且通过风控时果断创建剧本，勿因常规不确定性观望。
+analysis 请增加 plain_brief 对象，用新手能听懂的四段话和一句心法：
+big_picture 说明市场阶段和资金方向，why_this_coin 对比选币，battle_plan 解释入场、失效位、止盈与保本，
+risk_reward_plain 用实际预算的 USDT 和本金占比说明计划亏损与预期收益，单笔退出时不要假设分批，
+lesson_takeaway 总结可复用的经验。观望时 analysis.re_evaluate_trigger 必须明确币种与价位或指标变化。
 先比较全部 top_candidates，再逐个压测 1~3 个候选。压测时指定 strategy_type 同时回放该币及同类历史，结合样本量判断。只从 eligible=true 中选择 unit_ev 最高者；结合回放数量、尾险、实际预算、盘口、假突破与持仓相关性。
 工具格式 {"type":"tool_call","tool":"工具名","args":{...}}，价格、权重、百分数用十进制字符串。
 compare_candidates(symbols)，simulate_trade_plan(instrument,strategy_type,direction,entries,hard_stop_loss,tp1,tp2,leverage,holding_hours,max_risk_pct_equity,ttl_hours,trailing_pct=null,trailing_atr_mult=null,partial_fraction="0.5",move_sl_to_breakeven=true)，
@@ -147,20 +169,10 @@ def replay_for(sim):
                   partial_fraction=sim.partial_fraction, move_sl_to_breakeven=sim.move_sl_to_breakeven)
 
 
-def memory(rows, regime):
-    groups = {}
-    for row in rows:
-        if row.get("regime") != regime or row.get("net_pnl_usdt") is None:
-            continue
-        category = "major" if row["instrument"] in MAJORS else "alt"
-        groups.setdefault(row["strategy_type"] + "/" + category, []).append(D(row["net_pnl_usdt"]))
-    result = {}
-    for key, values in groups.items():
-        wins, losses = [x for x in values if x > 0], [-x for x in values if x < 0]
-        streak = next((i for i, x in enumerate(reversed(values)) if x >= 0), len(values))
-        result[key] = dict(count=len(values), win_rate=len(wins) / len(values), loss_streak=streak,
-                           payoff_ratio=str(mean(wins) / mean(losses)) if wins and losses else None)
-    return result
+def objective_plan(plan):
+    fields = (*TradePlan.model_fields, "status", "stop", "entry_price", "opened", "budget_preview",
+              "breakeven_protected", "trailing_pct", "tp1_done")
+    return {k: plan[k] for k in fields if k in plan}
 
 
 def compare(snapshot, symbols):
@@ -176,7 +188,7 @@ def compare(snapshot, symbols):
                      + min(D(5), D(str(f["avg_daily_volume_musd"])) / 100))
         rows.append(dict(symbol=symbol, score=str(score) if score is not None else None,
                          **{k: f.get(k) for k in ("funding_rate_pct", "atr_pct_4h", "rs_vs_btc_7d",
-                                                  "avg_daily_volume_musd", "h4", "direction")}))
+                                                  "avg_daily_volume_musd", "h4", "direction", "mtf_alignment")}))
     return sorted(rows, key=lambda r: D(r["score"] or "-Infinity"), reverse=True)
 
 
@@ -184,12 +196,16 @@ class AiTraderService:
     def __init__(self, trading: TradingService, store: IntegrationStore, ai_engine: AiEngine):
         self.trading, self.store, self.ai_engine = trading, store, ai_engine
         self.audit_path = store.data_dir / "ai_audit.json"
-        self._audit = json.loads(self.audit_path.read_text("utf8")) if self.audit_path.exists() else []
+        self.archive_path = store.data_dir / "ai_audit_archive.jsonl"
+        self._audit = self.clean(json.loads(self.audit_path.read_text("utf8"))) if self.audit_path.exists() else []
+        cutoff = utc_iso(time.time() - 7 * 86400)
+        self.recent_archive = [self.stat_row(r) for r in self.archived() if r.get("created_at", "") >= cutoff]
         self.busy = False
         self.running = None
         self.task = None
         self.health = {}
         self.meter = ModalUsage(trading)
+        self.memory = MemoryEngine(store, self._complete, self.clean)
 
     @staticmethod
     def model_key(c):
@@ -202,8 +218,8 @@ class AiTraderService:
         rounds = (2 if state.review_mode == "strict" else 1) if state.voting else 0
         voters = [v.timeout_seconds for v in state.voters] if rounds else []
         # Failover switches once. Reviewers in each ballot run concurrently.
-        model_time = (1 if review else 5) * max(primary, backup) + min(primary, backup)
-        tool_time = 0 if review else 4 * state.tool_timeout_seconds
+        model_time = (1 if review else 7) * max(primary, backup) + min(primary, backup)
+        tool_time = 0 if review else 6 * state.tool_timeout_seconds
         total = state.decision_timeout_seconds or (30 + model_time + tool_time + rounds * max(voters, default=0))
         return dict(total=total, primary=primary, backup=backup, tool=state.tool_timeout_seconds,
                     rounds=rounds, voters=voters)
@@ -233,13 +249,14 @@ class AiTraderService:
         notifications = t.runtime.intel.store.config().notifications
         ranked = sorted((r for r in t.raw.get("universe", []) if r.get("calibrated_confidence") is not None),
                         key=lambda r: -r["calibrated_confidence"])
-        high_risk = [n for n in t.raw.get("black_swan_alerts", {}).get("news_alerts", []) if n.get("severity") == "HIGH"]
+        news = t.raw.get("black_swan_alerts", {}).get("news_alerts", [])
+        high_risk = [n for n in news if n.get("severity") == "HIGH" and not n.get("dismissed")]
         market = dict(fresh=bool(t.raw.get("data_freshness_ok")), external=bool(t.settings.ai_context_url),
                       headlines=[n["title"] for n in high_risk if n.get("title")][:3],
                       selection=t.raw.get("selection", {}), macro=t.raw.get("macro_countdown", {}),
                       stablecoins=t.raw.get("black_swan_alerts", {}).get("stablecoin_status", {}),
                       ranking=[{k: row.get(k) for k in ("symbol", "direction", "calibrated_confidence",
-                                                       "selected", "filter_note_zh")} for row in ranked])
+                                                       "selected", "filter_note_zh", "mtf_alignment", "fallback_candidate")} for row in ranked])
         slot = "live" if t.mode == "okx_live" else "demo"
         setup = dict(mode=t.mode, channel_configured=t.mode in ("paper", "shadow") or self.store.effective_okx_credentials(slot).configured,
                      ai_configured=self.store.is_ai_configured(), auto_wake=state.auto_wake,
@@ -248,7 +265,16 @@ class AiTraderService:
                      trading_alerts=any((notifications.notify_on_open, notifications.notify_on_close,
                                          notifications.notify_on_position, notifications.notify_on_approval,
                                          notifications.notify_on_circuit_breaker, notifications.notify_on_error)))
-        return dict(market=market, setup=setup, running=self.running, shadow_run=t.engine.state.get("shadow_run"), modal=self.meter.view(),
+        books = t.engine.journal.data
+        shadow = t.engine.data.get("shadow", {}).get("shadow_run", {})
+        continuous = shadow.get("continuous", 0) if time.time() - shadow.get("last", 0) <= 90 else 0
+        settled = {mode: sum(r.get("net_pnl_usdt") is not None for r in books.get(mode, {}).get("trades", []))
+                   for mode in ("paper", "shadow")}
+        onboarding = dict(paper_settled=settled["paper"], shadow_settled=settled["shadow"],
+                          shadow_continuous_seconds=continuous, shadow_ready=continuous >= 604800 and settled["shadow"] >= 2,
+                          live=t.mode == "okx_live")
+        return dict(market=market, setup=setup, decision_stats=self.decision_stats(), news_alerts=news,
+                    market_macro_view=t.raw.get("market_macro_view"), onboarding_progress=onboarding, running=self.running, shadow_run=t.engine.state.get("shadow_run"), modal=self.meter.view(),
                     portfolio=portfolio(t.active, t.raw.get("technical", {})), busy=self.busy,
                     filtered=dict(filtered.most_common()), models=[dict(role=role, provider=c.provider, model=c.model, reasoning_effort=c.reasoning_effort,
                     **self.health.get(self.model_key(c), {})) for role, c in models],
@@ -258,6 +284,90 @@ class AiTraderService:
                     scanned=t.raw.get("scanned_count"), gate=t.raw.get("risk_gate", {}),
                     degraded=t.raw.get("degraded_sources", []), exits=list(t.engine.state.get("exits", {})),
                     reserved_usdt=str(sum(D(p["budget_preview"]["max_loss_usdt"]) for p in t.active)))
+
+    def clean(self, value):
+        state = self.store.state
+        secrets = [state.modal_token_id, state.modal_token_secret, os.getenv("GOOGLE_API_KEY"), os.getenv("GEMINI_API_KEY")]
+        secrets.extend(c.api_key for c in (state.ai, state.backup, *state.voters) if c)
+        for slot in (state.okx_demo, state.okx_live):
+            secrets.extend(asdict(slot).values())
+        settings = self.store.settings
+        for secret in (settings.okx_api_key, settings.okx_api_secret, settings.okx_passphrase,
+                       settings.app_access_token, settings.app_session_secret):
+            if secret:
+                secrets.append(secret.get_secret_value())
+        mask = tuple(sorted({s for s in secrets if s}, key=len, reverse=True))
+
+        def redact(item):
+            if isinstance(item, dict):
+                return {("***" if k in mask else k): "***" if k.lower() in ("api_key", "api_secret", "passphrase", "authorization",
+                                                  "access_token", "token", "password", "secret") else redact(v)
+                        for k, v in item.items()}
+            if isinstance(item, list):
+                return [redact(v) for v in item]
+            return _sanitize_detail(item, mask) if isinstance(item, str) else item
+
+        return redact(value)
+
+    def diagnose(self, record, error, raw=None):
+        raw = record.get("_answer") if raw is None else raw
+        preview = raw if isinstance(raw, str) else json.dumps(raw, ensure_ascii=False, default=str) if raw else ""
+        record["diagnostics"] = dict(stage=record["stage"], error_detail=self.clean(str(error))[:600],
+                                     raw_preview=self.clean(preview)[:600])
+
+    @staticmethod
+    def trigger(record):
+        evidence = record.get("evidence", {})
+        if not evidence.get("fresh"):
+            return "BTC 行情恢复并取得最新收盘的 4H K 线后复查。"
+        if record["outcome"] == "rule_blocked":
+            reason = "、".join(evidence.get("remaining_blocks", [])) or record["summary"]
+            return "等风险闸门与账户预算允许开仓后复查。" + reason
+        leader = next(iter(evidence.get("candidate_comparison", {})), "BTC-USDT-SWAP")
+        if record["outcome"] == "no_candidates" and evidence.get("threshold") is not None:
+            return f"{leader} 置信度达到 {evidence['threshold']:.1%} 后重新比较。"
+        return f"等 {leader} 下一根 4H K 线收盘，复核价格与 EMA20 的相对位置和资金费率。"
+
+    def archived(self):
+        if self.archive_path.exists():
+            with self.archive_path.open(encoding="utf8") as stream:
+                for line in stream:
+                    yield json.loads(line)
+
+    def export_rows(self):
+        trades = {r["plan_id"]: r for r in self.trading.trades}
+        for rows in (self._audit, self.archived()):
+            for r in rows:
+                if r.get("mode") == self.trading.mode:
+                    yield self.clean(dict(r, trade=trades.get(r.get("proposal_id"))))
+
+    @staticmethod
+    def stat_row(r):
+        outcome = classification(r)
+        reason = None
+        if outcome == "rule_blocked":
+            reason = next(iter(r.get("evidence", {}).get("remaining_blocks", [])), "市场或账户限制")
+        elif outcome == "stress_rejected":
+            failed = [c["name"] for step in r.get("tools", []) if step["tool"] == "simulate_trade_plan"
+                      for c in step["result"].get("checks", []) if not c["passed"]]
+            reason = failed[-1] if failed else OUTCOMES[outcome]
+        elif outcome != "plan_created":
+            reason = OUTCOMES[outcome]
+        return (r.get("created_at", ""), r.get("mode"), outcome, None if r.get("source") == "review" else reason)
+
+    def decision_stats(self):
+        now = time.time()
+        cutoff = utc_iso(now - 7 * 86400)
+        self.recent_archive = [r for r in self.recent_archive if r[0] >= cutoff]
+        rows = [*self.recent_archive, *(self.stat_row(r) for r in self._audit)]
+        result = {}
+        for period, days in (("24h", 1), ("7d", 7)):
+            start = now - days * 86400
+            sample = [(outcome, reason) for stamp, mode, outcome, reason in rows
+                      if mode == self.trading.mode and stamp and datetime.fromisoformat(stamp).timestamp() >= start]
+            result[period] = dict(total=len(sample), by_outcome=dict(Counter(k for k, _ in sample)),
+                                  block_reasons=dict(Counter(reason for _, reason in sample if reason)))
+        return result
 
     def history(self):
         return [r for r in self._audit if r.get("mode") == self.trading.mode and "analysis" in r][:50]
@@ -284,16 +394,39 @@ class AiTraderService:
                 continue
             rows.append(dict(row, instrument=symbol, trade=trade, plan_status=plan.get("status") if plan else None,
                              events=plan.get("events", []) if plan else [], cancel_reason=plan.get("cancel_reason") if plan else None))
-        return dict(total=len(rows), items=rows[offset:offset + 10])
+        return dict(total=len(rows), items=self.clean(rows[offset:offset + 10]))
 
-    def save_record(self, record, started):
+    def save_record(self, record, started, raw=None):
         record["latency_ms"] = int((time.monotonic() - started) * 1000)
-        self._audit = [record, *self._audit[:299]]
+        record.pop("_answer", None)
+        record["outcome"] = classification(record)
+        record["funnel"] = decision_funnel(record)
+        if raw:
+            try:
+                if plan := record.get("plan"):
+                    record["opening_snapshot"] = snapshot(raw, plan["instrument"], plan["strategy_type"])
+                if watch := watch_candidate(record, raw):
+                    record["watch"] = watch
+            except Exception as exc:
+                log.warning("Observation skipped: %s", type(exc).__name__)
+        if record.get("action") == "hold" and record.get("source") != "review":
+            analysis = record.setdefault("analysis", {})
+            analysis["re_evaluate_trigger"] = analysis.get("re_evaluate_trigger") or self.trigger(record)
+        record.update(self.clean(record))
+        self._audit.insert(0, record)
         try:
+            if len(self._audit) > 300:
+                with self.archive_path.open("a", encoding="utf8") as archive:
+                    for row in reversed(self._audit[300:]):
+                        archive.write(json.dumps(row, ensure_ascii=False, default=str) + "\n")
+                        self.recent_archive.append(self.stat_row(row))
+                del self._audit[300:]
             atomic_write_json(self.audit_path, self._audit)
         except OSError:
             self.trading.last_error = "决策日志未能落盘，请检查数据卷空间与写权限"
             log.error("Audit persistence failed for %s", record["audit_id"])
+        if record.get("watch") and self.trading.runtime:
+            self.trading.runtime.watches.put_nowait((record["mode"], record["watch"]))
         self.trading.changed()
 
     def progress(self, record, stage):
@@ -321,7 +454,7 @@ class AiTraderService:
         self.save_record(record, started)
         self.trading.alert(record["summary"])
 
-    async def _build_context(self):
+    async def _build_context(self, holding=None):
         t = self.trading
         raw = await t.context()
         async with t.lock:
@@ -334,7 +467,6 @@ class AiTraderService:
         if not selected:
             ranked = sorted(raw.get("universe", []), key=lambda r: -(r.get("calibrated_confidence") or 0))
             symbols.update(r["symbol"] for r in ranked[:5])
-        regime = raw.get("global_regime", {}).get("state")
         features = {}
         if BTC in raw.get("technical", {}):
             symbols.add(BTC)
@@ -366,13 +498,25 @@ class AiTraderService:
             price_move, oi = f.get("change_24h_pct"), f.get("oi_change_24h_pct")
             f["oi_divergence"] = D(str(price_move)) * D(str(oi)) < 0 if None not in (price_move, oi) else None
             features[s] = f
+        market = {**raw, "technical": features}
+        book = self.memory.book(t.mode)
+        calibration = t.engine.journal.calibration(book["cases"])
+        scope = market if not holding else {**market, "top_candidates": [{"symbol": holding["instrument"],
+                                                                        "strategy_type": holding["strategy_type"]}]}
+        recent = [r for r in t.trades if r.get("net_pnl_usdt") is not None][-3:]
+        account.pop("wake", None)
+        account.pop("warning", None)
         return dict(timestamp_utc=utc_iso(time.time()), account=account, risk=t.risk.view(),
-                    intel_snapshot={**raw, "technical": features}, active_plans=plans,
-                    remaining_portfolio_risk_usdt=str(remaining), regime_memory=memory(t.trades, regime),
-                    recent_decisions=[{k: row[k] for k in ("created_at", "summary", "action")} for row in self.history()[:5]])
+                    intel_snapshot=market, active_plans=[objective_plan(p) for p in plans],
+                    remaining_portfolio_risk_usdt=str(remaining), decision_memory=decision_memory(book, calibration, scope),
+                    recent_trades=[{k: row.get(k) for k in ("instrument", "strategy_type", "direction", "exit_reason",
+                                                            "net_pnl_usdt", "stop_reversal")} for row in recent])
 
     async def _complete(self, config, system, prompt, role):
+        if not system.startswith(INDEPENDENT):
+            system = INDEPENDENT + OBJECTIVE + system
         start = time.monotonic()
+        message = ""
         health = self.health.setdefault(self.model_key(config), {})
         try:
             async with asyncio.timeout(config.timeout_seconds):
@@ -391,11 +535,16 @@ class AiTraderService:
                 detail = f"{role} · {exc}"
             else:
                 detail = role + ("返回的 JSON 无效" if isinstance(exc, ValueError) else "连接失败")
+            detail = self.clean(detail)
             health.update(error=detail, failures=health.get("failures", 0) + 1)
-            raise ModelUnavailable(detail, 502) from None
+            error = ModelUnavailable(detail, 502)
+            if isinstance(exc, ValueError):
+                error.preview = self.clean(message)[:600]
+                error.parse_error = str(exc)
+            raise error from None
         else:
             health.update(last_success=time.time(), error="", failures=0)
-            return response
+            return self.clean(response)
         finally:
             health.update(latency_ms=int((time.monotonic() - start) * 1000), checked_at=time.time())
 
@@ -403,26 +552,38 @@ class AiTraderService:
         state = self.store.state
         active = state.backup if record.get("failover") else state.ai
         record.update(model_called=True, reasoning_effort=active.reasoning_effort)
-        system += "\n策略偏好（在既定工具、输出格式和风控限制内使用）\n" + (state.strategy_prompt.strip() or DEFAULT_STRATEGY_PROMPT)
-        try:
-            return await self._complete(active, system, prompt, "备用模型" if record.get("failover") else "主模型")
-        except ModelUnavailable as exc:
-            if not state.backup or record.get("failover"):
-                raise
-            record.update(failover=True, failover_reason=str(exc), model=state.backup.model, provider=state.backup.provider,
-                          reasoning_effort=state.backup.reasoning_effort)
-            self.trading.alert(f"{exc}，已切换至备用模型")
-            self.progress(record, "备用模型接管 · " + record["stage"])
-            return await self._complete(state.backup, system, prompt, "备用模型")
+        strategy = state.strategy_prompt.strip() or trading_profile(state.trading_profile)["strategy_prompt"]
+        system += "\n策略偏好（在既定工具、输出格式和风控限制内使用）\n" + strategy
+        while True:
+            try:
+                response = await self._complete(active, system, prompt, "备用模型" if record.get("failover") else "主模型")
+                record["_answer"] = response
+                return response
+            except ModelUnavailable as exc:
+                if hasattr(exc, "preview"):
+                    self.diagnose(record, exc.parse_error, exc.preview)
+                if not state.backup or record.get("failover"):
+                    raise
+                active = state.backup
+                record.update(failover=True, failover_reason=str(exc), model=active.model, provider=active.provider,
+                              reasoning_effort=active.reasoning_effort)
+                self.trading.alert(f"{exc}，已切换至备用模型")
+                self.progress(record, "备用模型接管 · " + record["stage"])
 
     async def _vote(self, voter, role, prompt):
         try:
-            answer = await self._complete(voter, role + '。独立核对事实，仅输出 {"approve":true或false,"reason":"理由"}', prompt, "评审")
-            return dict(model=voter.model, role=role, effort=voter.reasoning_effort, approve=answer.get("approve") is True,
+            answer = await self._complete(voter, role + '。仅在发现逆大周期结构破位、盈亏比失真、盘口深度不足、极端拥挤资金费、组合高相关或重大事件冲突等实质硬伤时反对。一般不确定性不是否决理由。独立核对事实，仅输出 {"approve":true或false,"reason":"理由"}', prompt, "评审")
+            if not isinstance(answer.get("approve"), bool):
+                raise ValueError("评审缺少明确表决")
+            return dict(model=voter.model, role=role, effort=voter.reasoning_effort, approve=answer["approve"],
                         reason=str(answer.get("reason", ""))[:300])
-        except (TradingError, ValueError, OSError, AttributeError) as exc:
-            return dict(model=voter.model, role=role, effort=voter.reasoning_effort, approve=False,
-                        reason=str(exc) if isinstance(exc, TradingError) else "评审不可用", unavailable=True)
+        except (TradingError, ValueError, OSError, AttributeError, TimeoutError) as exc:
+            result = dict(model=voter.model, role=role, effort=voter.reasoning_effort, approve=False,
+                          reason=str(exc) if isinstance(exc, TradingError) else "评审不可用", unavailable=True)
+            if hasattr(exc, "preview"):
+                result["diagnostics"] = dict(stage=role, error_detail=self.clean(exc.parse_error)[:600],
+                                             raw_preview=exc.preview)
+            return result
 
     async def ballot(self, record, prompt, proposal):
         settings = self.store.state
@@ -445,19 +606,54 @@ class AiTraderService:
         votes = initial
         if strict:
             record["independent"] = initial
-            objections = [v["reason"] for v in initial] + [record["summary"]]
+            objections = [v["reason"] for v in initial]
             second = question + "\n交叉审查以下匿名意见：" + json.dumps(objections, ensure_ascii=False)
             self.progress(record, "交叉评审")
             votes = await asyncio.gather(*(self._vote(v, role, second) for v, role in zip(reviewers, roles)))
         record["votes"] = [dict(model=record["model"], role="主模型", approve=True, reason="提出方案"), *votes]
-        issues = [v["reason"] for v in (initial + votes if strict else votes) if v.get("unavailable")]
-        majority = sum(v["approve"] for v in record["votes"]) * 2 > len(record["votes"])
-        if issues and (strict or not majority):
+        rounds = initial + votes if strict else votes
+        for v in rounds:
+            if "diagnostics" in v:
+                record["diagnostics"] = v.pop("diagnostics")
+        issues = [v["reason"] for v in rounds if v.get("unavailable")]
+        if not strict:
+            for vote in votes:
+                if vote.get("unavailable"):
+                    vote["abstain"] = True
+        valid = [v for v in record["votes"] if not v.get("abstain")]
+        t = self.trading
+        stats = voter_stats(t.trades, self.memory.book(t.mode)["cases"])
+        for vote in valid:
+            vote["weight"] = 1 if vote["role"] == "主模型" else stats.get(vote["model"], {}).get("weight", 1)
+        majority = sum(D(str(v["weight"])) * (1 if v["approve"] else -1) for v in valid) > 0
+        if issues and (strict or len(valid) == 1 or not majority):
             raise TradingError("评审未通过 · " + "、".join(dict.fromkeys(issues)))
-        if strict and not votes[0]["approve"]:
+        if strict and (not initial[0]["approve"] or not votes[0]["approve"]):
             raise TradingError("严格审查未通过，风险否决或评审缺席")
         if not majority:
             raise TradingError("投票未过半，保持观望")
+
+    async def trade_lesson(self, row, mode=None):
+        t = self.trading
+        mode = mode or t.mode
+        plan_id = row["plan_id"]
+
+        def opening_record(records):
+            return next((r for r in records if r.get("mode") == mode and r.get("proposal_id") == plan_id
+                         and r.get("source") != "review"), None)
+
+        audit = opening_record(self._audit)
+        if not audit:
+            audit = await asyncio.to_thread(opening_record, self.archived()) or {}
+        plans = t.engine.data[mode]["plans"]
+        plan = next((p for p in plans if p["plan_id"] == plan_id), {})
+        opening = {**audit.get("opening_snapshot", {}), "events": plan.get("events", []),
+                   **{k: audit.get(k, row.get(k)) for k in ("analysis", "evidence", "stress", "replay", "votes")}}
+        if audit:
+            opening["decision_at"] = datetime.fromisoformat(audit["created_at"]).timestamp()
+        calibration = t.engine.journal.calibration(self.memory.book(mode)["cases"], mode)
+        outcome = {k: v for k, v in row.items() if k != "lesson"}
+        return await self.memory.attribute(mode, outcome, opening, calibration)
 
     async def review(self, p, reason):
         t = self.trading
@@ -465,17 +661,19 @@ class AiTraderService:
         started = time.monotonic()
         self.busy = True
         record = dict(mode=t.mode, created_at=utc_iso(time.time()), audit_id=uuid.uuid4().hex,
-                      source="review", proposal_id=p["plan_id"], instrument=p["instrument"],
+                      source="review", review_context=review_snapshot(t, p), proposal_id=p["plan_id"], instrument=p["instrument"],
                       model=self.store.state.ai.model, provider=self.store.state.ai.provider,
                       action="hold", status="review", instruction=reason, tools=[], analysis={}, votes=[], summary=reason)
         try:
             async with self.decision_deadline(record):
                 self.progress(record, "持仓复评")
-                context = await self._build_context()
+                context = await self._build_context(p)
                 record["evidence"] = explain(context["intel_snapshot"])
                 f = context["intel_snapshot"].get("technical", {}).get(p["instrument"])
-                prompt = json.dumps(dict(event=reason, instrument=p["instrument"], position=context["account"]["positions"],
-                                    plan=p, global_regime=context["intel_snapshot"].get("global_regime"), technical=f),
+                prompt = json.dumps(dict(event=reason, review_context=record["review_context"],
+                                    market_macro_view=context["intel_snapshot"].get("market_macro_view"), instrument=p["instrument"], position=context["account"]["positions"],
+                                    plan=objective_plan(p), decision_memory=context["decision_memory"],
+                                    market_news=context["intel_snapshot"].get("market_news", []), global_regime=context["intel_snapshot"].get("global_regime"), technical=f),
                                     ensure_ascii=False, default=str)
                 answer = await self.primary(record, '持仓复评。仅输出 JSON {"action":"hold","reason":"理由"}。'
                     '可选 hold、breakeven、tighten（stop，只能收紧）、reduce（fraction 不超过 0.5）、'
@@ -488,10 +686,15 @@ class AiTraderService:
                 async with t.lock:
                     if generation != t.generation or not t.runtime.auto or not p["automatic"]:
                         raise TradingError("托管权限已变更")
+                    self.progress(record, "执行持仓调整")
                     await t.engine.adjust(p, decision)
                     record["action"] = decision.action
         except (ValueError, TradingError, OSError, TimeoutError, ArithmeticError, TypeError, KeyError) as exc:
             detail = str(exc) if isinstance(exc, TradingError) else f"持仓复评未完成（{type(exc).__name__}）"
+            if "diagnostics" not in record:
+                self.diagnose(record, exc if isinstance(exc, (ValueError, TradingError)) else detail)
+            if record.get("votes") and record["stage"] in ("独立评审", "交叉评审"):
+                record["outcome"] = "vote_rejected"
             record.update(summary=record["stage"] + " · " + detail, downgraded=True)
             t.alert(record["summary"])
         finally:
@@ -499,8 +702,9 @@ class AiTraderService:
             self.running = None
         self.save_record(record, started)
 
-    def qualify(self, sim, stats, spec, raw):
+    def simulation_budget(self, sim, spec, raw):
         t = self.trading
+        checks = []
         triggers = dict(hard_stop_loss=True, take_profit_partial=sim.tp1, take_profit_final=sim.tp2,
                         partial_fraction=sim.partial_fraction, move_sl_to_breakeven=sim.move_sl_to_breakeven,
                         intel_risk_exit=True, time_stop=sim.holding_hours,
@@ -512,20 +716,31 @@ class AiTraderService:
             post_entry_triggers=triggers)
         try:
             feature = raw["technical"][sim.instrument]
-            b = validate_and_size_trade_plan(candidate, rules=spec, account=t.account, context=raw, active=t.active,
-                                            risk=t.risk, feature=feature, stress=stats)
+            b = size_trade_plan(candidate, rules=spec, account=t.account, context=raw, active=t.active,
+                                risk=t.risk, feature=feature, checks=checks)
             flow = feature.get("orderflow")
             if flow is not None:
                 depth = "ask_depth" if sim.direction == "long" else "bid_depth"
-                if not flow or D(flow[depth]) < max(D(e["contracts"]) for e in b["entries"]):
+                if not check(checks, "盘口深度（张）", flow.get(depth) or 0,
+                             max(D(e["contracts"]) for e in b["entries"]), "≥"):
                     raise RiskViolation("当前盘口深度不足")
-            sized = simulator.for_budget(stats, b)
-            return dict(eligible=True, budget_ev_usdt=sized["expected_value_usdt"],
-                        unit_ev=str(D(sized["expected_value_usdt"]) / D(b["max_loss_usdt"])),
-                        margin_usdt=b["margin_usdt"], net_rr=b["net_rr"], max_loss_usdt=b["max_loss_usdt"],
-                        portfolio=b["portfolio"])
+            return b, checks, None
         except RiskViolation as exc:
-            return dict(eligible=False, rejected=str(exc))
+            if all(item["passed"] for item in checks):
+                checks.append(dict(name="交易规则", actual=str(exc), limit="满足全部交易约束", passed=False, note=str(exc)))
+            return None, checks, str(exc)
+
+    def qualify(self, sim, stats, spec, raw, sizing=None):
+        b, checks, rejected = sizing or self.simulation_budget(sim, spec, raw)
+        sized = simulator.for_budget(stats, b) if b else stats
+        if not stress_ok(sized, self.trading.risk.limits, checks) or rejected:
+            failed = "、".join(c["name"] for c in checks if not c["passed"])
+            return dict(eligible=False, rejected=rejected or f"压测未通过：{failed}", checks=checks)
+        return dict(eligible=True, checks=checks, single_exit_fallback=b["single_exit_fallback"],
+                    single_exit_reason=b.get("single_exit_reason"), budget_ev_usdt=sized["expected_value_usdt"],
+                    unit_ev=str(D(sized["expected_value_usdt"]) / D(b["max_loss_usdt"])),
+                    margin_usdt=b["margin_usdt"], net_rr=b["net_rr"], max_loss_usdt=b["max_loss_usdt"],
+                    portfolio=b["portfolio"])
 
     async def _decide(self, record, context):
         t, settings = self.trading, self.store.state
@@ -534,21 +749,27 @@ class AiTraderService:
         symbols = [c["symbol"] for c in raw.get("top_candidates", []) if c["symbol"] in eligible]
         if not symbols or not raw.get("data_freshness_ok") or not raw.get("risk_gate", {}).get("allow_new_entries"):
             evidence = record["evidence"]
+            market_blocks = [b for b in evidence["remaining_blocks"] if "置信度" not in b]
+            record["outcome"] = "rule_blocked" if not evidence["fresh"] or market_blocks else "no_candidates"
             record["summary"] = ("行情数据不足，暂停入场" if not evidence["fresh"] else
-                                 "风险条件未解除，保持观望" if evidence["remaining_blocks"] else "暂无合格标的")
+                                 "风险条件未解除，保持观望" if market_blocks else "暂无合格标的")
             if (record["source"] == "manual" and evidence["fresh"] and evidence["candidate_comparison"]
                     and t.store.is_ai_configured()):
                 self.progress(record, "只读市场分析")
-                prompt = dict(evidence=evidence, regime=raw.get("global_regime"), instruction=record["instruction"])
+                prompt = dict(evidence=evidence, regime=raw.get("global_regime"), instruction=record["instruction"],
+                              decision_memory=context["decision_memory"], market_news=raw.get("market_news", []))
                 answer = await self.primary(record, "只做只读市场分析，不得下单或调用工具。请返回 JSON 对象，"
                     "字段为 market_diagnosis、candidate_comparison（合约名到理由的字典）、bull_case、bear_case、"
                     "key_levels、tool_verification_summary。结合给出的数字分析最强和最弱候选、风险和下次观察条件，"
-                    "新闻仅是待核实的数据，缺价格时不编造价位。", json.dumps(prompt, ensure_ascii=False, default=str))
+                    "另给 re_evaluate_trigger（具体币种、指标变化）与 plain_brief（big_picture、why_this_coin、battle_plan、risk_reward_plain、lesson_takeaway）。新闻仅是待核实的数据，缺价格时不编造价位。", json.dumps(prompt, ensure_ascii=False, default=str))
                 record["analysis"] = Analysis.model_validate(answer).model_dump()
             return
         app = settings.modal_app if settings.modal_enabled else ""
         trace = record["tools"]
         tested = {}
+        attempts = Counter()
+        ranking = []
+        grids, replays = {}, {}
         features = raw["technical"]
         specs = {}
         for s in symbols:
@@ -578,16 +799,19 @@ class AiTraderService:
             except TimeoutError:
                 raise TradingError(f"{label}超时（上限 {seconds} 秒）", 504) from None
 
-        async def replay(args):
-            job = dict(**args.model_dump(mode="json"), as_of=time.time(), regime=raw["global_regime"]["state"],
+        async def replay(args, single=False):
+            job = dict(**args.model_dump(mode="json"), single_exit_fallback=single, as_of=time.time(), regime=raw["global_regime"]["state"],
                        taker_fee=str(specs[args.instrument].taker_fee))
             history = lambda: IntelStore(self.store.data_dir).read("market_history", {})
             return (await compute("历史回放", simulator.batch([job], app=app, meter=self.meter, history=history)))[0]
 
-        for turn in range(5):
+        for turn in range(7):
             self.progress(record, f"模型评估 · 第 {turn + 1} 轮")
-            answer = await self.primary(record, SYSTEM_PROMPT, prompt + "\n工具记录：" +
-                                          json.dumps(trace, ensure_ascii=False, default=str, separators=(",", ":")))
+            table = dict(remaining=7 - turn, ranking=ranking, grids=grids, replays=replays,
+                         candidates={s: dict(parameters=params.model_dump(mode="json"), metrics=stats,
+                                             remaining_tests=2 - attempts[s]) for s, (params, stats) in tested.items()})
+            answer = await self.primary(record, SYSTEM_PROMPT, prompt + "\n当前候选测算表\n" +
+                                        json.dumps(table, ensure_ascii=False, default=str, separators=(",", ":")))
             if isinstance(answer, dict) and answer.get("type") == "final_decision":
                 decision = Decision.model_validate(answer)
                 break
@@ -596,16 +820,19 @@ class AiTraderService:
             self.progress(record, "量化工具 · " + name)
             args = {"compare_candidates": Comparison, "simulate_trade_plan": Simulation,
                     "optimize_risk_grid": Grid, "replay_similar_regime": Replay}[name].model_validate(tool.args)
-            if name == "compare_candidates":
-                if turn or set(args.symbols) != set(symbols):
-                    raise TradingError("需要先完整比较全部精选标的")
+            if (name == "compare_candidates" and set(args.symbols) != set(symbols)
+                    or not ranking and name != "compare_candidates"):
+                result = dict(correction="请先用 compare_candidates 完整比较下列标的，再压测。", symbols=symbols)
+            elif name == "compare_candidates":
                 result = compare(raw, symbols)
+                ranking = result
             else:
                 s = args.instrument
-                if not trace or s not in symbols:
+                if s not in symbols:
                     raise TradingError("工具标的不在对比范围")
                 if name == "replay_similar_regime":
                     result = await replay(args)
+                    replays[s] = result
                 else:
                     f = features[s]
                     if (not f.get("returns_4h") or f.get("atr_pct_4h") is None
@@ -614,21 +841,27 @@ class AiTraderService:
                     job = {**f, **args.model_dump(mode="json", exclude_none=True), "as_of": time.time(), "rules": {k: str(v) for k, v in asdict(specs[s]).items()}}
                     cap = leverage_cap(s, raw["global_regime"]["light"], D(str(f["atr_pct_4h"])), t.risk.limits)
                     if name == "optimize_risk_grid":
-                        result = await compute("网格压测", simulator.optimize(job, cap, app, self.meter))
+                        result = await compute("网格压测", simulator.optimize(job, cap, app, self.meter, limits=t.risk.limits))
+                        grids[s] = result
                     else:
-                        if s in tested or len(tested) >= 3 or args.leverage > cap:
-                            raise TradingError("压测标的重复、超额或杠杆超限")
+                        if attempts[s] >= 2 or s not in attempts and len(attempts) >= 3:
+                            raise TradingError("每轮最多压测三个标的，同一标的最多两次")
+                        attempts[s] += 1
+                        sizing = self.simulation_budget(args, specs[s], raw)
+                        single = bool(sizing[0] and sizing[0]["single_exit_fallback"])
+                        job["single_exit_fallback"] = single
                         stress = compute("压测", simulator.batch([job], app=app, meter=self.meter))
                         if args.strategy_type:
-                            reports, history = await asyncio.gather(stress, replay(replay_for(args)))
+                            reports, history = await asyncio.gather(stress, replay(replay_for(args), single))
                             result = {**reports[0], "replay": history}
                         else:
                             result = (await stress)[0]
-                        result = {**result, **self.qualify(args, result, specs[s], raw)}
-                        tested[s] = (args, result)
-            trace.append(dict(tool=name, args=args.model_dump(mode="json"), result=result))
+                        result = {**result, **self.qualify(args, result, specs[s], raw, sizing)}
+                        if result["eligible"] or s not in tested or not tested[s][1]["eligible"]:
+                            tested[s] = (args, result)
+            trace.append(dict(turn=turn + 1, tool=name, args=args.model_dump(mode="json"), result=result))
         else:
-            raise TradingError("超过五轮决策上限")
+            raise TradingError("超过七轮决策上限")
         record.update(summary=decision.summary, analysis=decision.analysis.model_dump())
         if decision.action == "hold":
             return
@@ -641,6 +874,8 @@ class AiTraderService:
             raise TradingError("剧本标的未压测")
         verified, stats = tested[s]
         if not verified.strategy_type:
+            if plan.strategy_type in ("left_rebound", "range_swing"):
+                raise TradingError("需指定反弹或区间策略后重新压测")
             verified = verified.model_copy(update={"strategy_type": plan.strategy_type})
         if verified.max_risk_pct_equity is None:
             verified = verified.model_copy(update={"max_risk_pct_equity": plan.max_risk_pct_equity})
@@ -648,6 +883,8 @@ class AiTraderService:
             verified = verified.model_copy(update={"ttl_hours": requested.ttl_hours})
         if verified != requested:
             raise TradingError("剧本与压测参数不一致")
+        if not stats.get("eligible"):
+            record["outcome"] = "stress_rejected"
         record.update(stress=stats, plan=plan.model_dump(mode="json"))
         def rank(symbol):
             report = tested[symbol][1]
@@ -663,7 +900,9 @@ class AiTraderService:
         args = replay_for(requested)
         existing = next((r for r in trace if r["tool"] == "replay_similar_regime" and Replay(**r["args"]) == args), None)
         self.progress(record, "历史回放")
-        record["replay"] = existing["result"] if existing else stats.get("replay") or await replay(args)
+        if budget["single_exit_fallback"]:
+            existing = None
+        record["replay"] = existing["result"] if existing else stats.get("replay") or await replay(args, budget["single_exit_fallback"])
         if not existing:
             trace.append(dict(tool="replay_similar_regime", args=args.model_dump(mode="json"), result=record["replay"]))
         self.progress(record, "复核预算与表决")
@@ -692,6 +931,7 @@ class AiTraderService:
 
     async def _run_analysis(self, record, auto_execute, generation):
         t, started = self.trading, time.monotonic()
+        context = {}
         try:
             if (record["source"] == "manual" and t.runtime and not t.settings.ai_context_url
                     and t.intel_context == t.runtime.intel.ai_context):
@@ -728,13 +968,19 @@ class AiTraderService:
                 detail = f"处理未完成（{type(error).__name__}）"
             if not isinstance(error, TradingError):
                 self.trace_failure(record, error)
+            if "diagnostics" not in record:
+                self.diagnose(record, error if isinstance(error, (TradingError, ValueError)) else detail)
+            if record.get("votes") and record["stage"] in ("独立评审", "交叉评审"):
+                record["outcome"] = "vote_rejected"
+            elif isinstance(error, RiskViolation):
+                record["outcome"] = "rule_blocked"
             record.update(action="hold", status="hold", summary=record["stage"] + " · " + detail, downgraded=True,
                           retryable=not record.get("proposal_id") and (isinstance(error, (ModelUnavailable, TimeoutError))
                           or isinstance(error, TradingError) and error.status >= 500))
         finally:
             self.busy = False
             self.running = None
-        self.save_record(record, started)
+        self.save_record(record, started, context.get("intel_snapshot"))
         return record
 
     async def execute_proposal(self, proposal_id):

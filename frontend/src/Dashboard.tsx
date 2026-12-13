@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { MarketOverview } from './MarketOverview'
+import { Hint } from './TradingGuide'
 import { CustodyMonitor } from './CustodyMonitor'
 import { AiAssistantPanel, DecisionLog } from './AiAssistantPanel'
 import { payload, type Api } from './api'
@@ -20,7 +21,7 @@ function Curve({ journal }: {journal: Journal}) {
       <path d={path+' L600 120 H0 Z'} fill="url(#growth)"/>
       <path d={path} fill="none" stroke="currentColor" strokeWidth="2.2" vectorEffect="non-scaling-stroke"/>
     </svg>
-    <div className="section-head"><small>胜率 {percent(journal.win_rate)}</small><small>盈亏比 {number(journal.payoff_ratio)}</small><small>最大回撤 {number(journal.max_drawdown_pct)}%</small></div>
+    <div className="section-head"><small>胜率 {percent(journal.win_rate)}</small><small>盈亏比<Hint term="盈亏比"/> {number(journal.payoff_ratio)}</small><small>最大回撤 {number(journal.max_drawdown_pct)}%</small></div>
   </div>
 }
 
@@ -156,7 +157,7 @@ export function Dashboard({ api, logout }: { api: Api; logout: () => Promise<voi
     </div></header>
     <main className="workspace console">
       {error && <div className="notice error" role="alert">{error} <button onClick={refresh}>刷新</button></div>}
-      {tab==='logs' ? <DecisionLog api={api} revision={[control,account?.mode,history[0]?.audit_id,journal?.trades[0]?.net_pnl_usdt,...plans.map(p=>p.status+p.stop+p.tp1_filled)].join('/')}/> :
+      {tab==='logs' ? <DecisionLog api={api} revision={[control,account?.mode,history[0]?.audit_id,journal?.trades[0]?.net_pnl_usdt,journal?.trades.map(t=>[t.lesson?.verdict,t.lesson?.source].join()).join(),...plans.map(p=>p.status+p.stop+p.tp1_filled)].join('/')}/> :
        tab==='settings' ? <IntegrationsPanel api={api} onRefresh={refresh} onDirtyChange={setDirty}/> : <>
         <section className="panel portfolio">
           <div className="section-head">
@@ -188,7 +189,7 @@ export function Dashboard({ api, logout }: { api: Api; logout: () => Promise<voi
           <div className="holdings">{account?.positions.map(p => <article className="inset" key={p.instrument}>
             <div className="section-head"><h3>{coin(p.instrument)}　<span className={p.side === 'long' ? 'green' : 'red'}>{direction(p.side)} {p.leverage}×</span> <small>{p.contracts} 张</small></h3>
               {p.breakeven_protected && <span className="mode">已保本保护</span>}
-              <button disabled={busy || stopping} onClick={() => act('/control/breakeven', { instrument:p.instrument })}>移至保本</button>
+              <button disabled={busy || stopping} onClick={() => act('/control/breakeven', { instrument:p.instrument })}>移至保本</button><Hint term="保本止损"/>
               <button className="exit-one" disabled={busy || stopping || monitor?.exits?.includes(p.instrument)} onClick={() => act('/control/exit/'+p.instrument)}>
                 {monitor?.exits?.includes(p.instrument) ? '退出确认中' : '单币退出'}</button></div>
             <div className="metrics">{[['开仓均价', p.entry_price], ['标记价',p.mark_price], ['浮盈亏',p.unrealized_pnl_usdt],
