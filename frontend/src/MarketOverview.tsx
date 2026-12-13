@@ -1,5 +1,6 @@
 import { useState } from 'react'
 import { payload, type Api } from './api'
+import { logTime } from './time'
 import { Hint } from './TradingGuide'
 import { alignment, channelNames, coin, modes, number, percent, type Account, type Monitor } from './types'
 
@@ -99,7 +100,7 @@ export function MarketOverview({api,account,monitor:m,refresh,openSettings}:{
     {!!m.news_alerts?.length && <section className="news-list"><h3>新闻告警</h3>{m.news_alerts.map(n=>
       <div className="news-row" key={n.id}>
         <div><strong className={n.dismissed?'muted':n.severity==='HIGH'?'red':'yellow'}>{n.dismissed?'已忽略':n.severity==='HIGH'?'高危 · 暂停开仓':'常规提示'}</strong>　{n.title}
-          <br/><small>{n.source} · 至 {new Date(n.expires_at).toLocaleString()}</small></div>
+          <br/><small>{n.source} · 至 {logTime(n.expires_at)}</small></div>
         {market.external ? <small>由外部情报源管理</small> : <button disabled={loading} onClick={()=>toggleNews(n.id,n.dismissed)}>{n.dismissed?'恢复':'标记误报并忽略'}</button>}
       </div>)}</section>}
     {!m.news_alerts?.length && market.headlines?.map((title,i)=><p key={i}>高危新闻 · {title}</p>)}

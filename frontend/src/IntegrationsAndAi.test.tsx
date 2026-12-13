@@ -218,23 +218,25 @@ it('saves confidence as a fraction, model-specific effort levels and custom stra
 })
 
 it('opens automatic logs and shows score gaps, news, execution and actual result',async () => {
-  const record = {audit_id:'abc',created_at:new Date().toISOString(),summary:'条件未满足',action:'hold',source:'automatic',
+  const record = {audit_id:'abc',created_at:'2026-12-12T16:19:37Z',summary:'条件未满足',action:'hold',source:'automatic',
     format_retry:{turn:5,model:'primary',issues:'analysis.key_levels 应为文本'},
     model_called:true,analysis:{},votes:[],tools:[],evidence:{market_diagnosis:'BTC 4H 缺最新收盘 K 线',candidate_comparison:{SOL:'距门槛差 4 个百分点'},
     news:[{title:'订单簿异常',source:'市场',published_at:new Date().toISOString()}],remaining_blocks:[],degraded:[]}}
   const closed = {...record,audit_id:'def',summary:'趋势延续',action:'create_trade_plan',
-    events:[{at:1,detail:'第一档止盈成交 5 张'}],trade:{instrument,direction:'long',strategy_type:'trend_pullback',closed_at:27,entry_price:'100',exit_price:'120',
+    events:[{at:Date.parse('2026-12-12T16:28:00Z') / 1000,detail:'第一档止盈成交 5 张'}],trade:{instrument,direction:'long',strategy_type:'trend_pullback',closed_at:27,entry_price:'100',exit_price:'120',
     exit_reason:'take_profit_final',net_pnl_usdt:'50',stress:{expected_value_usdt:'18'}}}
   const {user} = setup({'/ai/logs?kind=all&q=&offset=0':{items:[record],total:1},
     '/ai/logs?kind=closed&q=&offset=0':{items:[closed],total:1}})
   await user.click(screen.getByText('托管日志'))
   await user.click(await screen.findByText('条件未满足'))
+  expect(screen.getByText(/2026\/12\/13 00:19:37.*自动唤醒/)).toBeVisible()
   expect(screen.getByText(/4H 缺最新/)).toBeVisible()
   expect(screen.getByText(/第 5 轮.*格式修正.*analysis.key_levels 应为文本/)).toBeVisible()
   expect(screen.getByText(/距门槛差/)).toBeVisible()
   expect(screen.getByText('订单簿异常')).toBeVisible()
   await user.click(screen.getByText('已平仓复盘'))
   await user.click(await screen.findByText('趋势延续'))
+  expect(screen.getByText('2026/12/13 00:28:00')).toBeVisible()
   expect(screen.getByText(/第一档止盈成交/)).toBeVisible()
   expect(screen.getByText(/实际净损益/)).toBeVisible()
 })

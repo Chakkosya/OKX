@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react'
 import { payload, type Api } from './api'
+import { logTime } from './time'
 import { number, percent, translateStrategy } from './types'
 
 type Scope = {regime:string;strategy:string;category:string}
@@ -111,7 +112,7 @@ export function MemoryPanel({api,revision}:{api:Api;revision:string}) {
         {Object.entries(p.horizons).map(([h,r])=><p key={h}>{h} · {r.samples} 个样本 · {labels[r.reliability]} · 同向 {percent(r.hit_rate)} · 利好反转 {percent(r.reversal_rate)} · 标的 {number(r.avg_return_pct)}% · BTC {number(r.avg_btc_pct)}% · 超额 {number(r.avg_excess_pct)}%</p>)}
       </article>)}
       <details><summary>近期进化日志（{data.consolidation_log.length}）</summary>
-        {data.consolidation_log.map((e,i)=><p key={i}>{new Date(e.at*1000).toLocaleString()} · {labels[e.op]} · {scope(e.scope)} · {e.condition} → {e.action}</p>)}
+        {data.consolidation_log.map((e,i)=><p key={i}>{logTime(e.at)} · {labels[e.op]} · {scope(e.scope)} · {e.condition} → {e.action}</p>)}
       </details>
     </>}
   </details>

@@ -151,7 +151,7 @@ export function SettingsTab({ cooldown, lockFor, active, snapshot, configChanged
   function addEvent(event: FormEvent) {
     event.preventDefault()
     if (!eventTitle.trim() || !eventTime || busy) return
-    const parsed = new Date(eventTime)
+    const parsed = new Date(eventTime + '+08:00')
     if (Number.isNaN(parsed.getTime())) {
       setError('请选择有效的事件时间。')
       return
@@ -270,7 +270,7 @@ export function SettingsTab({ cooldown, lockFor, active, snapshot, configChanged
       </form>
       <section className="panel intel-stack">
         <h2>自定义宏观事件</h2>
-        <p className="muted">请按本地时间选择事件时间，保存时会转换为 UTC。</p>
+        <p className="muted">请按北京时间（UTC+8）填写事件时间，静默窗口以此为准。</p>
         <form onSubmit={addEvent}>
           <fieldset className="intel-form-grid" disabled={busy}>
             <label>事件名称<input value={eventTitle} required onChange={event => setEventTitle(event.target.value)} /></label>

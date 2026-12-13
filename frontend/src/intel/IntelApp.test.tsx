@@ -176,6 +176,25 @@ describe('IntelApp', () => {
     expect(screen.getByRole('button', { name: '立即刷新' })).toBeEnabled()
   })
 
+  it('displays and submits macro events in Beijing time across midnight', async () => {
+    const added = { title: '利率决议', timestamp: '2026-12-12T16:30:00.000Z' }
+    const addEvent = vi.fn<Route>(() => json(added))
+    mockApi(dashboard(), {
+      [`GET ${intel}/config`]: () => json({ ...settings, custom_macro_events:
+        addEvent.mock.calls.length ? [{ ...added, id: 'rate' }] : [] }),
+      [`POST ${intel}/macro-events`]: addEvent,
+    })
+    render(<IntelApp />)
+    expect(await screen.findByText(/上次更新 2026\/12\/04 08:00/)).toBeVisible()
+    fireEvent.click(screen.getByRole('button', { name: '傻瓜设置' }))
+    fireEvent.change(await screen.findByLabelText('事件名称'), { target: { value: added.title } })
+    fireEvent.change(screen.getByLabelText('事件时间'), { target: { value: '2026-12-13T00:30' } })
+    fireEvent.click(screen.getByRole('button', { name: '添加事件' }))
+    expect(await screen.findByText('宏观事件已添加。')).toBeVisible()
+    expect(addEvent).toHaveBeenCalledWith(expect.objectContaining({ body: JSON.stringify(added) }))
+    expect(screen.getByText('2026/12/13 00:30')).toBeVisible()
+  })
+
   it('applies a preset, previews the live context and sends a test notification', async () => {
     const fetch = mockApi(dashboard(), {
       [`POST ${intel}/config/preset/conservative`]: () => json({ ...settings, preset: 'conservative', universe_size: 30 }),

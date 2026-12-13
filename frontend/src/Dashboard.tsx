@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
+import { clockTime } from './time'
 import { MarketOverview } from './MarketOverview'
 import { Hint } from './TradingGuide'
 import { CustodyMonitor } from './CustodyMonitor'
@@ -140,7 +141,7 @@ export function Dashboard({ api, logout }: { api: Api; logout: () => Promise<voi
   const cooling = risk && risk.cooldown_until * 1000 > Date.now()
   const state = stopping ? '正在确认全平…' : stopped ? '已安全全平并停机' : paused ?
     risk?.profit_halt ? '日内利润回撤保护' : risk?.daily_halt ? '日亏损熔断' : risk?.weekly_halt ? '7 日回撤熔断' : (risk?.loss_streak ?? 0) >= 3 ? '连续止损暂停托管' : '已暂停新开仓' :
-    cooling ? '连亏冷静期 · 至 ' + new Date(risk.cooldown_until * 1000).toLocaleTimeString() :
+    cooling ? '连亏冷静期 · 至 ' + clockTime(risk.cooldown_until) :
     !account ? '等待账户数据' :
     account?.auto ? '全自动托管中' : account?.ai_execution_mode === 'auto' ? '自动唤醒未运行' : '审批模式'
   return <>
@@ -162,7 +163,7 @@ export function Dashboard({ api, logout }: { api: Api; logout: () => Promise<voi
         <section className="panel portfolio">
           <div className="section-head">
             <div className="mode-group"><span className={'mode '+(account?.mode === 'okx_live' ? 'live':'')}>{account ? modes[account.mode] : '读取中'}</span>
-              <small>USDT 永续 · 逐仓</small></div>
+              <small>USDT 永续 · 逐仓 · 北京时间（UTC+8）</small></div>
             <small>{account?.feed === 'rest' ? 'REST 备用行情' : account?.feed === 'ws' ? 'WebSocket 行情' : account?.feed === 'paper' ? '本地行情' : '等待行情'}</small>
           </div>
           <div className="balance-grid">

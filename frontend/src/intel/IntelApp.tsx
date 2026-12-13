@@ -46,7 +46,7 @@ function RiskOverview({ context }: { context: AiContext }) {
       <section className={`intel-panoramic-cell${context.data_freshness_ok ? '' : ' intel-tone-yellow'}`}>
         <span className="intel-kicker">数据新鲜度</span>
         <strong>{context.data_freshness_ok ? '行情新鲜' : '行情过期或待巡检'}</strong>
-        <small>上次更新 {dateTime(context.timestamp)}</small>
+        <small>上次更新 {dateTime(context.timestamp)}（北京时间）</small>
         <small>数据已过去 {context.data_age_seconds == null ? '—' : `${num(context.data_age_seconds / 60, 1)} 分钟`}</small>
       </section>
     </div>

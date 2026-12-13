@@ -1,3 +1,4 @@
+import { calendarDate, logTime } from './time'
 import { MemoryPanel } from './MemoryPanel'
 import { Attribution } from './CustodyMonitor'
 import { Hint, LessonCard, Strategy } from './TradingGuide'
@@ -83,7 +84,7 @@ function Report({ decision: d, expanded=false }: {decision: Decision;expanded?:b
   return <article className="report">
     <Guide decision={d}/>
     {!expanded && <div className="section-head"><h3 className={d.downgraded ? 'red' : ''}>{d.action === 'hold' ? '观望 · ' : ''}{translateStrategy(d.summary)}</h3>
-      <small>{new Date(d.created_at).toLocaleString()}</small></div>}
+      <small>{logTime(d.created_at)}</small></div>}
     <p className="muted">{d.source==='review' ? '持仓复评' : d.source==='automatic' ? '自动唤醒' : d.source==='manual' ? '主动扫描' : '历史记录'}
       {d.instruction && ' · '+translateStrategy(d.instruction)}　{d.model_called===false?'规则判断 · 未调用模型':(d.model || d.provider || '')}
       {d.model_called && ' · 思维强度 '+(d.reasoning_effort==='auto'?'默认':d.reasoning_effort)}
@@ -95,11 +96,11 @@ function Report({ decision: d, expanded=false }: {decision: Decision;expanded?:b
       {d.source !== 'review' && ' · 压测或回放每次 '+d.timeout_budget.tool+' 秒'}
       {d.timeout_budget.rounds > 0 && ' · 评审 '+d.timeout_budget.rounds+' 轮，每人单次 '+d.timeout_budget.voters.join(' / ')+' 秒'}</small>}
     {facts && <div className="evidence">
-      <div className="section-head"><strong>当时的市场与筛选依据</strong><small>{facts.timestamp ? new Date(facts.timestamp).toLocaleString():'暂无快照'}</small></div>
+      <div className="section-head"><strong>当时的市场与筛选依据</strong><small>{facts.timestamp ? logTime(facts.timestamp):'暂无快照'}</small></div>
       <p>扫描 {facts.scanned ?? '—'}　观察 {facts.universe}　精选 {facts.qualified}　门槛 {percent(facts.threshold)}</p>
       <p>{facts.market_diagnosis}</p>
       {facts.news.map((n,i)=><div className="news-evidence" key={i}>
-        <strong>{n.title}</strong><br/><small>{n.source} · {new Date(n.published_at).toLocaleString()}　{n.matched_keywords?.join(' / ')}</small>
+        <strong>{n.title}</strong><br/><small>{n.source} · {logTime(n.published_at)}　{n.matched_keywords?.join(' / ')}</small>
       </div>)}
       {Object.entries(facts.candidate_comparison).map(([symbol,detail])=>
         <div key={symbol} className="score-line"><strong>{coin(symbol)}</strong><span>{detail}</span></div>)}
@@ -128,16 +129,16 @@ function Report({ decision: d, expanded=false }: {decision: Decision;expanded?:b
       {replay.sample_size ? <><p>{replay.sample_size} 笔 · 胜率 {percent(replay.win_rate)} · 盈亏比 {number(replay.payoff_ratio)}</p>
         <small>最大回撤 {number(replay.max_drawdown_pct)}%　同币 {replay.own_samples ?? '—'} 笔　含 15 分钟数据 {replay.samples_15m ?? 0} 笔</small>
         {!!replay.windows?.length && <details><summary>滚动样本外验证 · {replay.windows.length} 窗</summary>
-          {replay.windows.map(w => <p key={w.start}>{new Date(w.start*1000).toLocaleDateString()}　训练 {w.train} 笔 {percent(Number(w.train_mean))}　样本外 {w.test} 笔 {percent(Number(w.test_mean))}</p>)}</details>}</> : <p>暂无同类行情样本</p>}</div>}</div>
+          {replay.windows.map(w => <p key={w.start}>{calendarDate(w.start)}　训练 {w.train} 笔 {percent(Number(w.train_mean))}　样本外 {w.test} 笔 {percent(Number(w.test_mean))}</p>)}</details>}</> : <p>暂无同类行情样本</p>}</div>}</div>
     </details>}
     {d.independent && <details><summary>独立初审</summary>{d.independent.map((v,i) => <p key={i}>{v.role} · {v.model}　{translateStrategy(v.reason ?? '')}</p>)}</details>}
     {d.votes.length > 0 && <div className="tool-trace"><strong>投票表决</strong>{d.votes.map((v,i) =>
       <span className={v.abstain?'yellow':v.approve ? 'green' : 'red'} key={i}>{v.role} {v.model}{v.effort && v.effort!=='auto'?' · '+v.effort:''} · {v.abstain?'弃权':v.approve ? '同意' : '反对'}{v.weight!=null && ' × '+number(v.weight)}　{translateStrategy(v.reason ?? '')}</span>)}</div>}
     {!!d.events?.length && <div className="audit-events"><h3>执行过程</h3>{d.events.map((event,i) =>
-      <p key={i}><small>{new Date(event.at*1000).toLocaleString()}</small>　{event.detail}</p>)}</div>}
+      <p key={i}><small>{logTime(event.at)}</small>　{event.detail}</p>)}</div>}
     {d.cancel_reason && <p>撤单原因　{d.cancel_reason}</p>}
     {d.trade && <div className="inset"><h3>交易复盘 · {coin(d.trade.instrument)} {direction(d.trade.direction)}</h3>
-      <p><Strategy id={d.trade.strategy_type}/> · {reasons[d.trade.exit_reason] || d.trade.exit_reason}　{new Date(d.trade.closed_at*1000).toLocaleString()}</p>
+      <p><Strategy id={d.trade.strategy_type}/> · {reasons[d.trade.exit_reason] || d.trade.exit_reason}　{logTime(d.trade.closed_at)}</p>
       <p>入场 {d.trade.entry_price}　离场 {d.trade.exit_price || '待确认'}　预期净收益 {number(d.trade.stress.expected_value_usdt)} USDT</p>
       <p>手续费 {number(d.trade.fees_usdt,4)}　资金费 {number(d.trade.funding_usdt,4)}　实际净损益 <strong className={tone(d.trade.net_pnl_usdt)}>{d.trade.net_pnl_usdt==null?'待结算':number(d.trade.net_pnl_usdt)+' USDT'}</strong>
         {d.trade.stop_reversal && ' · 扫损后反转'}</p>
@@ -177,10 +178,10 @@ export function DecisionLog({api,revision}:{api:Api;revision:string}) {
     <input type="search" aria-label="搜索托管日志" placeholder="搜索合约、模型、触发原因或记录编号" value={query}
       onChange={e=>{setQuery(e.target.value);setOffset(0)}}/>
     {error && <p className="red" role="alert">{error}</p>}
-    {page && <><small>当前通道共 {page.total} 条匹配记录 · 展开查看依据、表决、执行与结算</small>
+    {page && <><small>当前通道共 {page.total} 条匹配记录 · 北京时间（UTC+8） · 展开查看依据、表决、执行与结算</small>
       {page.items.map(d=><details className="log-entry" key={d.audit_id}>
         <summary>
-          <span className="log-meta">{new Date(d.created_at).toLocaleString()}　{d.source==='review'?'持仓复评':d.source==='manual'?'主动扫描':d.source==='automatic'?'自动唤醒':'历史记录'}</span>
+          <span className="log-meta">{logTime(d.created_at)}　{d.source==='review'?'持仓复评':d.source==='manual'?'主动扫描':d.source==='automatic'?'自动唤醒':'历史记录'}</span>
           <strong className={d.downgraded?'red':d.action==='hold'?'':'green'}>{d.instrument && coin(d.instrument)+' · '}{d.outcome ? outcomes[d.outcome] : recordLabels[d.action] || d.action}</strong>
           <span>{translateStrategy(d.summary)}</span>{d.trade && <b className={tone(d.trade.net_pnl_usdt)}>　{d.trade.net_pnl_usdt==null?'待结算':number(d.trade.net_pnl_usdt)+' USDT'}</b>}
         </summary>
@@ -198,7 +199,7 @@ function Rules({ plan: p }: {plan: Plan}) {
   const r = p.post_entry_triggers
   return <ul className="rules">
     {p.legs.map((e,i) => <li key={i}>{e.trigger_price ? '确认 '+e.trigger_price+' 后' : ''}限价 {e.price} → {e.contracts} 张 {e.filled_contracts && "（成交 "+ e.filled_contracts+"）"} · {e.state === 'waiting' ? '监控中' : e.state === 'filled' ? '已触发' : '已撤销'}</li>)}
-    <li>触及 {p.entry_cancel_rules.runaway_price} 或至 {new Date(p.expires * 1000).toLocaleString()} → 取消剩余入场</li>
+    <li>触及 {p.entry_cancel_rules.runaway_price} 或至 {logTime(p.expires)} → 取消剩余入场</li>
     <li>止损 {number(p.stop,10)} → 全平 {p.breakeven_protected && <b className="green">已移保本</b>}</li>
     {p.budget_preview.single_exit_fallback ? <li>跳过第一档分批止盈，保持整笔仓位</li> : <li>TP1 {r.take_profit_partial} → 平 {percent(Number(r.partial_fraction))}{r.move_sl_to_breakeven && '，移至扣费保本'} {p.status === 'PARTIAL_TP' && '· 已触发'}</li>}
     {p.tp1_target && <li>第一止盈成交 {p.tp1_filled ?? 0} / {p.tp1_target} 张</li>}
@@ -257,7 +258,7 @@ export function AiAssistantPanel({api,account,latest,monitor,plans,journal,refre
         <tbody>{journal.trades.slice(0,8).map(t => <Fragment key={t.plan_id}><tr><td>{coin(t.instrument)} {t.strategy_type && <Strategy id={t.strategy_type}/>}</td>
           <td>{reasons[t.exit_reason] || t.exit_reason}{t.stop_reversal && ' · 扫损后反转'}</td>
           <td>{number(t.stress.expected_value_usdt)}</td><td className={tone(t.net_pnl_usdt)}>{number(t.net_pnl_usdt)}</td>
-          <td>{number(t.fees_usdt,4)}</td><td>{number(t.funding_usdt,4)}</td><td>{new Date(t.closed_at*1000).toLocaleString()}</td></tr>
+          <td>{number(t.fees_usdt,4)}</td><td>{number(t.funding_usdt,4)}</td><td>{logTime(t.closed_at)}</td></tr>
           {t.lesson && <tr><td colSpan={7}><LessonCard lesson={t.lesson}/></td></tr>}</Fragment>)}</tbody></table></div>}
     <Attribution journal={journal}/>
   </section>

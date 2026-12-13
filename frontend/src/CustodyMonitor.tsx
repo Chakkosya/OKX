@@ -1,7 +1,8 @@
+import { shortTime } from './time'
 import {translateStrategy,coin,number,percent,tone,type Account,type Journal,type Decision,type Monitor,type Plan} from './types'
 
 function time(ts?:string|number) {
-  return ts ? new Date(typeof ts === 'number' ? ts * 1000 : ts).toLocaleString('zh-CN',{month:'numeric',day:'numeric',hour:'2-digit',minute:'2-digit',second:'2-digit'}) : '暂无'
+  return ts == null ? '暂无' : shortTime(ts)
 }
 
 export function CustodyMonitor({data:m, account, decisions, plans}:{data?: Monitor;account?:Account;decisions:Decision[];plans:Plan[]}) {
