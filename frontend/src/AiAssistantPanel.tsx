@@ -49,6 +49,7 @@ function Guide({decision:d}:{decision:Decision}) {
     {d.review_context && <div className="inset"><h3>复评触发时的持仓</h3><div className="metrics">
       {Object.entries(reviewMetrics).map(([key,label])=><div key={key}><small>{label}</small>
         <strong>{number(d.review_context?.[key],key.includes('price')?10:5)}</strong></div>)}</div></div>}
+    {d.format_retry && <p className="yellow">第 {d.format_retry.turn} 轮 · {d.format_retry.model} 已请求格式修正　{d.format_retry.issues}</p>}
     {d.diagnostics && <details><summary>异常诊断详情</summary><strong>{d.diagnostics.stage}</strong>
       <p>{d.diagnostics.error_detail}</p><pre>{d.diagnostics.raw_preview}</pre></details>}
   </>

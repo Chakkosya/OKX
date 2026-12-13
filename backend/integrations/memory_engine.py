@@ -105,7 +105,7 @@ def watch_candidate(record, raw):
             or record["outcome"] == "downgraded"):
         return
     plan = record.get("plan") or {}
-    picks = ranked_candidates(raw)
+    picks = [r for r in ranked_candidates(raw) if r["symbol"] not in record.get("entry_blocks", {})]
     if not picks:
         return
     pick = next((r for r in picks if r["symbol"] == plan.get("instrument")), picks[0])

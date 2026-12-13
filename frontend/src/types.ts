@@ -207,6 +207,7 @@ export interface Decision {
   outcome?:string
   funnel?:{name:string;status:'pass'|'warn'|'block'|'skip';note:string}[]
   diagnostics?:{stage:string;error_detail:string;raw_preview:string}
+  format_retry?:{turn:number;model:string;issues:string}
   review_context?:Record<string,string|null>
   timeout_budget?:TimeoutBudget;failover_reason?:string;failure_at?:string
   audit_id?: string; source?:'automatic'|'review'|'manual'; provider?:string; model_called?:boolean; reasoning_effort?:Effort

@@ -221,3 +221,90 @@ def test_schema_error_scrubs_upstream_data(trader, monkeypatch):
     response = trader.post("/api/ai/analyze", json={})
     assert "draft-upstream" not in response.text and "private-draft" not in response.text
     assert response.json()["diagnostics"]["stage"].endswith("simulate_trade_plan")
+
+
+def test_occupied_and_exhausted_candidates_end_without_another_model_call(trader, monkeypatch):
+    raw = configure(trader, monkeypatch, auto=True)
+    service = trader.app.state.ai_trader
+    t = service.trading
+    algo, zeta = "ALGO-USDT-SWAP", "ZETA-USDT-SWAP"
+    for row, symbol in zip(raw["universe"], [algo, zeta]):
+        row.update(symbol=symbol, fallback_candidate=True, calibrated_confidence=.43)
+        raw["technical"][symbol] = FEATURE
+        t.exchange.instrument_rules[symbol] = rules(symbol)
+        t.exchange.marks[symbol] = D("100")
+    arm(t, raw, symbol=algo)
+    comparison = dict(type="tool_call", tool="compare_candidates", args=dict(symbols=[algo, zeta]))
+    def simulation(s):
+        return dict(type="tool_call", tool="simulate_trade_plan",
+                    args=simulation_for(TradePlan(**plan(s))).model_dump(mode="json"))
+
+    replies = [comparison, simulation(algo), simulation(zeta), simulation(zeta)]
+    calls, simulations = [], []
+
+    async def answer(config, **kwargs):
+        calls.append(kwargs["user_prompt"])
+        return dict(text=json.dumps(replies.pop(0)))
+
+    def remote(app, name, jobs):
+        if name == "replay_trade_plan_history":
+            return [dict(sample_size=9, win_rate=.6)]
+        simulations.append(jobs[0]["instrument"])
+        return [dict(STRESS, notional_usdt="1000", cvar_99_usdt="50", expected_value_usdt="0")]
+
+    monkeypatch.setattr(service.ai_engine, "complete", answer)
+    monkeypatch.setattr("backend.plan_simulator.remote_map", remote)
+    record = asyncio.run(service.analyze(auto_execute=True))
+    assert len(calls) == 4 and simulations == [zeta, zeta]
+    assert record["outcome"] == "stress_rejected" and record["action"] == "hold"
+    assert "已有剧本或仓位" in record["summary"] and "净期望" in record["summary"]
+    assert "2 次压测" in record["funnel"][4]["note"] and record["watch"]["instrument"] == zeta
+    assert zeta in record["analysis"]["re_evaluate_trigger"]
+    assert not record.get("downgraded") and len(t.active) == 1
+    raw["top_candidates"] = raw["universe"][:1]
+    blocked = asyncio.run(service.analyze(auto_execute=True))
+    assert blocked["outcome"] == "rule_blocked" and "watch" not in blocked and len(calls) == 4
+
+
+@pytest.mark.parametrize("repair", ["valid", "invalid", "changed", "hold"])
+def test_fifth_round_format_retry_is_stateless_and_preserves_risk_limits(trader, monkeypatch, repair):
+    configure(trader, monkeypatch)
+    service = trader.app.state.ai_trader
+    service.store.state.voting = False
+    if repair == "valid":
+        trader.patch("/api/integrations/ai", json={"backup": dict(model="backup", provider="gemini_api",
+                                                                   api_key="reserve-12345")})
+    compare = dict(type="tool_call", tool="compare_candidates", args=dict(symbols=[SOL, ETH]))
+    sim = dict(type="tool_call", tool="simulate_trade_plan",
+               args=simulation_for(TradePlan(**plan())).model_dump(mode="json"))
+    analysis = dict(market_diagnosis="趋势", candidate_comparison={SOL:"领涨", ETH:"偏弱"}, bull_case="放量",
+                    bear_case="波动", key_levels="100", tool_verification_summary="通过")
+    decision = dict(type="final_decision", action="create_trade_plan", plan=plan(), summary="入场", analysis=analysis)
+    malformed = dict(decision, summary="不应重复的主观原文", analysis=dict(analysis, key_levels=[100, 110]))
+    if repair == "hold":
+        malformed.update(action="hold", plan=None)
+    corrected = malformed if repair == "invalid" else decision
+    if repair == "changed":
+        corrected = dict(decision, plan=dict(plan(), hard_stop_loss="94"))
+    replies = [compare, sim, compare, compare, malformed, corrected]
+    calls = []
+
+    async def answer(config, **kwargs):
+        calls.append((config.model, kwargs["user_prompt"]))
+        return dict(text=json.dumps(replies.pop(0)))
+
+    monkeypatch.setattr(service.ai_engine, "complete", answer)
+    record = trader.post("/api/ai/analyze", json={}).json()
+    assert len(calls) == 6 and record["format_retry"]["turn"] == 5
+    prompt = calls[-1][1]
+    assert "analysis.key_levels 应为文本" in prompt and "不应重复的主观原文" not in prompt
+    assert '"tool_call"' not in prompt
+    assert [step["turn"] for step in record["tools"] if "turn" in step] == [1, 2, 3, 4]
+    assert sum(step["tool"] == "simulate_trade_plan" for step in record["tools"]) == 1
+    if repair == "valid":
+        assert record["outcome"] == "plan_created" and calls[-1][0] == "backup"
+    else:
+        assert record["action"] == "hold" and not service.trading.active
+        reason = {"invalid":"analysis.key_levels 应为文本", "changed":"剧本与压测参数不一致",
+                  "hold":"观望格式修正不得改变交易动作"}
+        assert reason[repair] in record["summary"]

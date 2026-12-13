@@ -133,7 +133,8 @@ def classification(row):
         return "rule_blocked"
     if evidence.get("qualified") == 0:
         return "no_candidates"
-    attempts = [step["result"] for step in row.get("tools", []) if step["tool"] == "simulate_trade_plan"]
+    attempts = [step["result"] for step in row.get("tools", [])
+                if step["tool"] == "simulate_trade_plan" and "eligible" in step["result"]]
     return "stress_rejected" if attempts and not any(r.get("eligible") for r in attempts) else "ai_hold"
 
 

@@ -12,7 +12,7 @@ from dataclasses import asdict
 from decimal import Decimal as D
 from typing import Literal
 
-from pydantic import Field
+from pydantic import Field, ValidationError
 
 from backend import plan_simulator as simulator
 from backend.integrations.ai_engine import AiEngine, _sanitize_detail
@@ -122,9 +122,28 @@ class Tool(Strict):
     args: dict
 
 
+def format_issues(error, prefix=""):
+    messages = {
+        "missing": "缺少必填字段", "extra_forbidden": "不允许额外字段", "string_type": "应为文本",
+        "string_too_short": "文本不能为空", "dict_type": "应为键值对象", "model_type": "应为对象",
+        "list_type": "应为数组", "decimal_parsing": "应为十进制数字", "int_parsing": "应为整数",
+        "bool_parsing": "应为布尔值", "decimal_max_places": "小数位超过限制",
+    }
+    issues = []
+    for item in error.errors(include_input=False, include_url=False)[:4]:
+        path = ".".join(str(part) for part in item["loc"])
+        reason = messages.get(item["type"], item["msg"])
+        if item["type"] == "literal_error":
+            reason = "只允许 " + item["ctx"]["expected"]
+        issues.append(f"{prefix}{path} {reason}")
+    return "，".join(issues)
+
+
 SYSTEM_PROMPT = INDEPENDENT + OBJECTIVE + """记忆只供对照，不能代替实时证据和硬性校验。
+若有 format_requirements，按 fields 的字段约束输出完整 JSON，并遵守指定的 type 和 action。
 只根据当前候选测算表判断，已有 ranking 表示已完成比较，remaining 是剩余输出次数，最后一次必须输出最终决策。
 你负责逐仓 USDT 永续合约全市场选币。每轮只输出一个 JSON 对象，最多七轮（含最终决策）。
+entry_blocks 中的标的只参与比较，已有剧本或持仓，跳过压测和新开仓。
 最多压测三个不同标的，每币最多两次。第一次未通过时查看 checks 的差距，调整入场、止损、目标或杠杆重测。
 仓位和硬风控由代码执行。先读 market_macro_view 的广度、轮动、拥挤度，再看 mtf_alignment。
 优先顺日线趋势等 4H 回踩，避免日线空头追高、抄底。保底候选也要比较并压测。符合大周期、有优势且通过风控时果断创建剧本，勿因常规不确定性观望。
@@ -133,13 +152,20 @@ big_picture 说明市场阶段和资金方向，why_this_coin 对比选币，bat
 risk_reward_plain 用实际预算的 USDT 和本金占比说明计划亏损与预期收益，单笔退出时不要假设分批，
 lesson_takeaway 总结可复用的经验。观望时 analysis.re_evaluate_trigger 必须明确币种与价位或指标变化。
 先比较全部 top_candidates，再逐个压测 1~3 个候选。压测时指定 strategy_type 同时回放该币及同类历史，结合样本量判断。只从 eligible=true 中选择 unit_ev 最高者；结合回放数量、尾险、实际预算、盘口、假突破与持仓相关性。
-工具格式 {"type":"tool_call","tool":"工具名","args":{...}}，价格、权重、百分数用十进制字符串。
+工具格式示例 {"type":"tool_call","tool":"compare_candidates","args":{"symbols":["SOL-USDT-SWAP"]}}。
+工具名和参数只允许下列字段。价格、权重、百分数用十进制字符串。
 compare_candidates(symbols)，simulate_trade_plan(instrument,strategy_type,direction,entries,hard_stop_loss,tp1,tp2,leverage,holding_hours,max_risk_pct_equity,ttl_hours,trailing_pct=null,trailing_atr_mult=null,partial_fraction="0.5",move_sl_to_breakeven=true)，
 optimize_risk_grid(instrument,direction,entry_zone=[下限,上限],target_tp)，
 replay_similar_regime(instrument,strategy_type,direction,sl_pct,tp1_pct,tp2_pct,holding_hours)。
-最终必须输出 {"type":"final_decision","action":"hold或create_trade_plan","summary":"结论","analysis":{
+最终输出示例 {"type":"final_decision","action":"hold","summary":"结论","analysis":{
 "market_diagnosis":"BTC、ETF、宏观、黑天鹅","candidate_comparison":{"合约全名":"选取或淘汰理由"},
-"bull_case":"多头依据","bear_case":"空头依据","key_levels":"关键位","tool_verification_summary":"工具结论"},"plan":null}。
+"bull_case":"多头依据","bear_case":"空头依据","key_levels":"关键位","tool_verification_summary":"工具结论",
+"re_evaluate_trigger":"合约名及价位或指标变化","plain_brief":{"big_picture":"市场阶段","why_this_coin":"标的比较",
+"battle_plan":"执行条件","risk_reward_plain":"风险与收益","lesson_takeaway":"经验"}},"plan":null}。
+analysis 中除 candidate_comparison 和 plain_brief 外各字段均为字符串，两对象内每个值也必须是字符串。
+hold 时 plan 为 null。创建剧本用 action="create_trade_plan"，plan 严格按下方剧本结构填写。
+测算表的 parameters 是压测参数，不可直接复制为 plan。tp1、tp2、holding_hours 分别对应 post_entry_triggers
+内的 take_profit_partial、take_profit_final、time_stop，ttl_hours 放入 entry_cancel_rules，禁止增加其他字段。
 对比至少两个标的，不足两个按实际数量。无优势、数据不足或受限时 hold。创建剧本须原样采用已压测的参数。
 plan 示例 {"instrument":"SOL-USDT-SWAP","strategy_type":"trend_pullback","direction":"long","leverage":1,
 "max_risk_pct_equity":"0.5","entries":[{"type":"limit","price":"100","weight":"1"}],"hard_stop_loss":"95",
@@ -548,6 +574,16 @@ class AiTraderService:
         finally:
             health.update(latency_ms=int((time.monotonic() - start) * 1000), checked_at=time.time())
 
+    def use_backup(self, record, reason):
+        backup = self.store.state.backup
+        if not backup or record.get("failover"):
+            return False
+        record.update(failover=True, failover_reason=reason, model=backup.model, provider=backup.provider,
+                      reasoning_effort=backup.reasoning_effort)
+        self.trading.alert(f"{reason}，已切换至备用模型")
+        self.progress(record, "备用模型接管 · " + record["stage"])
+        return True
+
     async def primary(self, record, system, prompt):
         state = self.store.state
         active = state.backup if record.get("failover") else state.ai
@@ -562,13 +598,9 @@ class AiTraderService:
             except ModelUnavailable as exc:
                 if hasattr(exc, "preview"):
                     self.diagnose(record, exc.parse_error, exc.preview)
-                if not state.backup or record.get("failover"):
+                if not self.use_backup(record, str(exc)):
                     raise
                 active = state.backup
-                record.update(failover=True, failover_reason=str(exc), model=active.model, provider=active.provider,
-                              reasoning_effort=active.reasoning_effort)
-                self.trading.alert(f"{exc}，已切换至备用模型")
-                self.progress(record, "备用模型接管 · " + record["stage"])
 
     async def _vote(self, voter, role, prompt):
         try:
@@ -781,6 +813,17 @@ class AiTraderService:
         if not specs:
             raise TradingError("当前交易通道无可用候选合约")
         symbols = list(specs)
+        occupied = {p["instrument"] for p in [*context["active_plans"], *context["account"]["positions"]]}
+        blocked = {s: "已有剧本或仓位" for s in symbols if s in occupied}
+        record["entry_blocks"] = blocked
+        for s, reason in blocked.items():
+            comparison = record["evidence"]["candidate_comparison"]
+            comparison[s] = f"{reason}，不重复开仓 · " + comparison.get(s, "")
+        available = [s for s in symbols if s not in blocked]
+        if not available:
+            record.update(outcome="rule_blocked", summary="、".join(blocked) + " 已有剧本或仓位，暂停重复入场")
+            record["analysis"]["re_evaluate_trigger"] = "同币种剧本结束且仓位结清，或出现其他合格标的后复查。"
+            return
         for s, spec in specs.items():
             features[s]["tick"] = str(spec.tick)
             features[s]["taker_fee"] = str(spec.taker_fee)
@@ -805,21 +848,45 @@ class AiTraderService:
             history = lambda: IntelStore(self.store.data_dir).read("market_history", {})
             return (await compute("历史回放", simulator.batch([job], app=app, meter=self.meter, history=history)))[0]
 
+        correction = None
         for turn in range(7):
             self.progress(record, f"模型评估 · 第 {turn + 1} 轮")
-            table = dict(remaining=7 - turn, ranking=ranking, grids=grids, replays=replays,
+            table = dict(remaining=7 - turn, ranking=ranking, entry_blocks=blocked, grids=grids, replays=replays,
                          candidates={s: dict(parameters=params.model_dump(mode="json"), metrics=stats,
                                              remaining_tests=2 - attempts[s]) for s, (params, stats) in tested.items()})
+            if correction:
+                table["format_requirements"] = correction
             answer = await self.primary(record, SYSTEM_PROMPT, prompt + "\n当前候选测算表\n" +
                                         json.dumps(table, ensure_ascii=False, default=str, separators=(",", ":")))
-            if isinstance(answer, dict) and answer.get("type") == "final_decision":
-                decision = Decision.model_validate(answer)
-                break
-            tool = Tool.model_validate(answer)
-            name = tool.tool
-            self.progress(record, "量化工具 · " + name)
-            args = {"compare_candidates": Comparison, "simulate_trade_plan": Simulation,
-                    "optimize_risk_grid": Grid, "replay_similar_regime": Replay}[name].model_validate(tool.args)
+            final = answer.get("type") == "final_decision" or "action" in answer
+            if correction and correction.get("type") and answer.get("type") != "final_decision":
+                raise TradingError("决策格式修正必须返回最终决策")
+            if correction and correction.get("action") == "hold" and answer.get("action") != "hold":
+                raise TradingError("观望格式修正不得改变交易动作")
+            prefix = ""
+            try:
+                if final:
+                    decision = Decision.model_validate(answer)
+                    break
+                tool = Tool.model_validate(answer)
+                name = tool.tool
+                self.progress(record, "量化工具 · " + name)
+                prefix = "args."
+                args = {"compare_candidates": Comparison, "simulate_trade_plan": Simulation,
+                        "optimize_risk_grid": Grid, "replay_similar_regime": Replay}[name].model_validate(tool.args)
+            except ValidationError as exc:
+                issues = self.clean(format_issues(exc, prefix))[:450]
+                if turn == 6 or "format_retry" in record:
+                    raise TradingError("模型输出格式错误 · " + issues) from None
+                record["format_retry"] = dict(turn=turn + 1, issues=issues, model=record["model"])
+                correction = {"fields": issues}
+                if final:
+                    correction["type"] = "final_decision"
+                    if answer.get("action") == "hold":
+                        correction["action"] = "hold"
+                self.use_backup(record, "模型输出格式错误 · " + issues)
+                continue
+            correction = None
             if (name == "compare_candidates" and set(args.symbols) != set(symbols)
                     or not ranking and name != "compare_candidates"):
                 result = dict(correction="请先用 compare_candidates 完整比较下列标的，再压测。", symbols=symbols)
@@ -830,7 +897,9 @@ class AiTraderService:
                 s = args.instrument
                 if s not in symbols:
                     raise TradingError("工具标的不在对比范围")
-                if name == "replay_similar_regime":
+                if s in blocked:
+                    result = dict(correction=f"{s} {blocked[s]}，跳过计算，请评估其他标的")
+                elif name == "replay_similar_regime":
                     result = await replay(args)
                     replays[s] = result
                 else:
@@ -860,6 +929,22 @@ class AiTraderService:
                         if result["eligible"] or s not in tested or not tested[s][1]["eligible"]:
                             tested[s] = (args, result)
             trace.append(dict(turn=turn + 1, tool=name, args=args.model_dump(mode="json"), result=result))
+            if not tested or any(stats["eligible"] for _, stats in tested.values()):
+                continue
+            if any(attempts[s] < 2 and (s in attempts or len(attempts) < 3) for s in available):
+                continue
+            reasons = [f"{s} {reason}" for s, reason in blocked.items()]
+            reasons.extend(f"{s} 两次压测均未通过（{stats['rejected']}）" for s, (_, stats) in tested.items())
+            summary = " · ".join(reasons)
+            record.update(outcome="stress_rejected", summary=summary)
+            record["analysis"] = dict(
+                tool_verification_summary=summary,
+                re_evaluate_trigger=f"等 {'、'.join(tested)} 下一根 4H K 线收盘后重测，扣费净期望和风险指标均须过线。",
+                plain_brief=dict(big_picture=record["evidence"]["market_diagnosis"], why_this_coin=summary,
+                                 battle_plan="本轮没有通过全部入场条件的剧本，保持观望。",
+                                 risk_reward_plain="本轮没有新增仓位或风险预算。",
+                                 lesson_takeaway="候选排名只决定评估顺序，入场还要核对已有仓位和扣费后的收益。"))
+            return
         else:
             raise TradingError("超过七轮决策上限")
         record.update(summary=decision.summary, analysis=decision.analysis.model_dump())
@@ -962,8 +1047,8 @@ class AiTraderService:
                 detail = "行情刷新超时（上限 120 秒）" if record["stage"] == "刷新行情" else "请求超时"
             elif isinstance(error, OSError):
                 detail = "网络或数据卷读写失败，请检查连接和数据目录权限"
-            elif isinstance(error, ValueError) and record.get("model_called"):
-                detail = "模型输出不符合决策格式，请检查模型或自定义提示词"
+            elif isinstance(error, ValidationError):
+                detail = "字段校验未通过 · " + self.clean(format_issues(error))[:450]
             else:
                 detail = f"处理未完成（{type(error).__name__}）"
             if not isinstance(error, TradingError):
