@@ -55,6 +55,7 @@ export interface Monitor {
   onboarding_progress?: {paper_settled:number;shadow_settled:number;shadow_continuous_seconds:number;shadow_ready:boolean;live:boolean}
   setup?: {mode:TradingMode;channel_configured:boolean;ai_configured:boolean;auto_wake:boolean;allow_live_auto:boolean;notifications_enabled:boolean;channels:string[];trading_alerts:boolean}
   market?: {
+    news_blackout_enabled?:boolean; news_emergency_exit?:boolean
     fresh:boolean;external:boolean;headlines?:string[];selection:{threshold?:number;freshness_limit?:number;core_gaps?:string[]}
     macro:{macro_blackout_active?:boolean;next_event?:{title:string;timestamp:string;hours_until:number}}
     stablecoins:{status?:string;usdt_price?:number;usdc_price?:number;max_deviation_pct?:number;threshold_pct?:number}

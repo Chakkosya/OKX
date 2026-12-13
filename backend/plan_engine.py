@@ -10,6 +10,7 @@ from backend.journal import Journal, rule_lesson
 from backend.plan_simulator import for_budget
 from backend.okx.models import Account, OrderRequest, TradingError
 from backend.risk import RiskViolation, TradePlan, validate_and_size_trade_plan
+from intel.risk_guards import news_blocks_entries
 from intel.universe import whitelist
 
 OPEN = {"PENDING_APPROVAL", "ARMED", "ACTIVE", "PARTIAL_TP"}
@@ -21,8 +22,7 @@ def emergency(raw):
     return (raw.get("global_regime", {}).get("light") == "RED"
             or raw.get("macro_countdown", {}).get("macro_blackout_active")
             or alerts.get("stablecoin_status", {}).get("status") == "DEPEG"
-            or bool(raw.get("news_emergency_exit") and any(
-                a.get("severity") == "HIGH" and not a.get("dismissed") for a in alerts.get("news_alerts", []))))
+            or bool(raw.get("news_emergency_exit") and news_blocks_entries(raw)))
 
 
 class TradePlanEngine:
@@ -540,8 +540,7 @@ class TradePlanEngine:
         pos = t.account.positions.get(s)
         if p.get("opened") and (not pos or pos.position_id != p["position_id"] or pos.side != p["direction"]):
             alerts = raw.get("black_swan_alerts", {})
-            if (alerts.get("stablecoin_status", {}).get("status") == "DEPEG" or any(
-                    a.get("severity") == "HIGH" and not a.get("dismissed") for a in alerts.get("news_alerts", []))):
+            if alerts.get("stablecoin_status", {}).get("status") == "DEPEG" or news_blocks_entries(raw):
                 p["external_shock"] = True
             reason = p.get("exit_reason")
             if not reason and p.get("algo_id") and await self.ex.stop_filled(s, p["algo_id"]):

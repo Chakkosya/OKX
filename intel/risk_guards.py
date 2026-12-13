@@ -216,6 +216,13 @@ async def fetch_news(pipeline, now: float, feeds=None) -> tuple[list[dict], bool
     return sorted(alerts.values(), key=lambda alert: alert["published_at"], reverse=True), degraded
 
 
+def news_blocks_entries(context: dict) -> bool:
+    return context.get("news_blackout_enabled", True) and any(
+        item.get("severity") == "HIGH" and not item.get("dismissed")
+        for item in context.get("black_swan_alerts", {}).get("news_alerts", [])
+    )
+
+
 def apply_risk_gate(context: dict, candidates: list[dict], threshold: float, fallback_top_k: int = 0,
                     *, fallback_pool: list[dict] | None = None) -> None:
     regime = context["global_regime"]
@@ -232,8 +239,10 @@ def apply_risk_gate(context: dict, candidates: list[dict], threshold: float, fal
     if stablecoins["status"] == "DEPEG":
         stops.append("稳定币价格偏离已超过脱锚阈值")
     active = [item for item in news if not item.get("dismissed")]
-    if any(item["severity"] == "HIGH" for item in active):
+    if news_blocks_entries(context):
         stops.append("静默窗口内存在高危新闻告警")
+    elif any(item["severity"] == "HIGH" for item in active):
+        cautions.append("高危新闻仅提醒，不触发停开或平仓")
     if any(item["severity"] == "MEDIUM" for item in active):
         cautions.append("有常规新闻风险提示，请核对相关标的")
     if not stops and not qualified and fallback_top_k:

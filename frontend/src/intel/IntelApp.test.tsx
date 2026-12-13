@@ -51,6 +51,7 @@ function dashboard(): DashboardPayload {
 }
 
 const settings: IntelConfig = {
+  news_blackout_enabled: true, news_emergency_exit: false, news_blackout_hours: 6,
   preset: 'balanced', universe_size: 40, min_listing_days: 180, min_avg_daily_volume_musd: 20, max_candidates: 2,
   min_confidence_threshold: .62, correlation_dedup_threshold: .8, stablecoin_depeg_threshold_pct: .5,
   macro_blackout_before_hours: 2, macro_blackout_after_hours: 1, data_freshness_max_age_seconds: 5400,
@@ -142,6 +143,26 @@ describe('IntelApp', () => {
     if (context.black_swan_alerts.news_alerts.length) {
       expect(within(banner).getByRole('link', { name: '交易所冻结提现' })).toHaveAttribute('href', 'https://example.org/news')
     }
+  })
+
+  it('shows an advisory headline alongside eligible candidates and can re-enable the news gate', async () => {
+    const data = dashboard()
+    data.ai_context.news_blackout_enabled = false
+    data.ai_context.black_swan_alerts.news_alerts = [{id:'one',severity:'HIGH',title:'Solana exploit',
+      published_at:timestamp,source:'RSS',matched_keywords:['exploit'],link:''}]
+    const patch = vi.fn<Route>(() => json(settings))
+    mockApi(data, {[`GET ${intel}/config`]:()=>json({...settings,news_blackout_enabled:false}),[`PATCH ${intel}/config`]:patch})
+    render(<IntelApp />)
+    expect(await screen.findByText('高危新闻 · 仅提醒')).toBeVisible()
+    expect(screen.queryByText(/风控警报/)).toBeNull()
+    expect(screen.getAllByRole('button', { name: '带入仓位计算器' })).toHaveLength(2)
+    fireEvent.click(screen.getByRole('button', { name: '傻瓜设置' }))
+    const policy = await screen.findByRole('combobox',{name:'高危新闻处理'})
+    expect(policy).toHaveValue('notify')
+    fireEvent.change(policy, {target:{value:'pause'}})
+    fireEvent.click(screen.getByRole('button', {name:'保存设置'}))
+    await waitFor(()=>expect(patch).toHaveBeenCalled())
+    expect(JSON.parse(String(patch.mock.calls[0][0]?.body))).toEqual({news_blackout_enabled:true,news_emergency_exit:false})
   })
 
   it('shows the two signals and transfers the selected direction, entry and stop to the calculator', async () => {

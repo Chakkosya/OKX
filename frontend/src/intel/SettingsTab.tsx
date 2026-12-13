@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react'
+import { NewsPolicy } from '../NewsPolicy'
 import type { FormEvent } from 'react'
 import { actionCooldownSeconds, aiContextPath, errorMessage, IntelApiError, intelApi, remainingCooldown } from './api'
 import { dateTime, num, probability } from './format'
@@ -216,6 +217,7 @@ export function SettingsTab({ cooldown, lockFor, active, snapshot, configChanged
               <input id={`intel-${key}`} type="range" min={Math.min(min, config[key])} max={Math.max(max, config[key])}
                 step={step} value={settings[key]} onChange={event => setPatch({ ...patch, [key]: event.target.valueAsNumber })} />
             </div>)}
+            <NewsPolicy config={settings} disabled={busy} onChange={next=>setPatch({...patch,...next})}/>
             {intervalKeys.map(key => <label key={key}>{intervals[key]}
               <input type="number" min={1} max={1440} step={1} required value={Number.isNaN(settings[key]) ? '' : settings[key]}
                 onChange={event => setPatch({ ...patch, [key]: event.target.valueAsNumber })} />

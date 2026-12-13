@@ -191,6 +191,7 @@ class ProfilePatch(BaseModel):
     majors_only: bool | None = None
     min_confidence_threshold: float | None = Field(None, ge=0, le=1)
     ai_fallback_top_k: int | None = Field(None, ge=0, le=5)
+    news_blackout_enabled: bool | None = None
     news_blackout_hours: float | None = Field(None, ge=1, le=24)
     news_emergency_exit: bool | None = None
 

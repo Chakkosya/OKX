@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react'
 import { payload, type Api } from './api'
+import { NewsPolicy, type NewsSettings } from './NewsPolicy'
 import { Hint } from './TradingGuide'
 import { channelNames, type IntegrationsView, type Profile } from './types'
 
@@ -26,7 +27,7 @@ const channels = [
 ] as const
 
 type Notice = Record<string,string | boolean>
-type Selection = {majors_only:boolean;ai_fallback_top_k:number;news_blackout_hours:number;news_emergency_exit:boolean}
+type Selection = NewsSettings & {majors_only:boolean;ai_fallback_top_k:number}
 const titles = {steady:'稳健攒钱型',balanced:'均衡成长型',active:'积极机会型'}
 type Props = {
   data?:IntegrationsView; onSaved:(view:IntegrationsView,profileChanged:boolean)=>void
@@ -121,6 +122,9 @@ export function LimitsPanel({api,onRefresh,onDirtyChange,feedback,data,onSaved}:
         </button>
       })}</div>
       {profile && <p role="status" className="green">{titles[profile]}已填入，保存后生效。</p>}
+      {!data?.external_intel && <div className="limit-grid">
+        <NewsPolicy config={config} disabled={busy || !notice} onChange={next=>setSelection({...selection,...next})}/>
+      </div>}
       <details className="advanced"><summary>高级参数自定义</summary>
       <div className="limit-grid">{fields.map(([key,label,max]) => <label key={key}>{label}
         <input name={key} required={risk[key]!=null} type="number" min={key === 'profit_lock_trigger_pct' ? 0 : key==='min_net_rr'?1.2:key==='max_hit_sl_prob' ? 0.3 : 0.00000001}
@@ -139,10 +143,6 @@ export function LimitsPanel({api,onRefresh,onDirtyChange,feedback,data,onSaved}:
             onChange={e=>setSelection({...selection,majors_only:e.target.checked})}/>仅限主流龙头</label>
           <label>保底候选数（0 为关闭）<input type="number" min={0} max={5} value={config.ai_fallback_top_k ?? 2}
             onChange={e=>setSelection({...selection,ai_fallback_top_k:Number(e.target.value)})}/></label>
-          <label>高危新闻静默时长（小时）<input type="number" min={1} max={24} step="any" value={config.news_blackout_hours ?? 6}
-            onChange={e=>setSelection({...selection,news_blackout_hours:Number(e.target.value)})}/></label>
-          <label className="intel-check"><input type="checkbox" checked={!!config.news_emergency_exit}
-            onChange={e=>setSelection({...selection,news_emergency_exit:e.target.checked})}/>高危新闻同时触发持仓退出</label>
         </>}
       </div>
       <p>强平尾险上限固定为 1%。入场仍须满足滑点<Hint term="滑点"/>和仓位预算。</p>

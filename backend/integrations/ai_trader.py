@@ -351,6 +351,8 @@ class AiTraderService:
         news = t.raw.get("black_swan_alerts", {}).get("news_alerts", [])
         high_risk = [n for n in news if n.get("severity") == "HIGH" and not n.get("dismissed")]
         market = dict(fresh=bool(t.raw.get("data_freshness_ok")), external=bool(t.settings.ai_context_url),
+                      news_blackout_enabled=t.raw.get("news_blackout_enabled", True),
+                      news_emergency_exit=t.raw.get("news_emergency_exit", False),
                       headlines=[n["title"] for n in high_risk if n.get("title")][:3],
                       selection=t.raw.get("selection", {}), macro=t.raw.get("macro_countdown", {}),
                       stablecoins=t.raw.get("black_swan_alerts", {}).get("stablecoin_status", {}),

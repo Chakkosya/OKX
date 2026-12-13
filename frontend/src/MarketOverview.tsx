@@ -43,6 +43,8 @@ export function MarketOverview({api,account,monitor:m,refresh,openSettings}:{
   const stats = m.decision_stats?.[period]
   const reasons = Object.entries(stats?.block_reasons ?? {}).sort((a,b)=>b[1]-a[1])
   const held = reasons.reduce((sum,[,n])=>sum+n,0)
+  const highNewsAction = market.news_blackout_enabled === false ? '仅提醒' :
+    market.news_emergency_exit ? '暂停开仓并退出持仓' : '暂停开仓'
   const next = macro.next_event
   const minutes = next && Math.max(0,Math.ceil((timestampMs(next.timestamp) - Date.now()) / 60000))
   async function refreshMarket() {
@@ -97,10 +99,13 @@ export function MarketOverview({api,account,monitor:m,refresh,openSettings}:{
     {!m.scan && !market.fresh && <p className="yellow">等待首次巡检，尚无可用行情快照。</p>}
     {!!selection.core_gaps?.length && <p className="yellow">数据缺口　{selection.core_gaps.join('、')}</p>}
     {!!(m.scan || market.fresh) && !!m.gate?.halt_reasons?.length && <p className="yellow">{m.gate.halt_reasons.join(' · ')}</p>}
-    {!!m.news_alerts?.length && <section className="news-list"><h3>新闻告警</h3>{m.news_alerts.map(n=>
+    {!!m.news_alerts?.length && <section className="news-list">
+      <div className="section-head"><h3>新闻告警</h3>
+        {!market.external && <button onClick={openSettings}>新闻风控设置</button>}</div>
+      {m.news_alerts.map(n=>
       <div className="news-row" key={n.id}>
-        <div><strong className={n.dismissed?'muted':n.severity==='HIGH'?'red':'yellow'}>{n.dismissed?'已忽略':n.severity==='HIGH'?'高危 · 暂停开仓':'常规提示'}</strong>　{n.title}
-          <br/><small>{n.source} · 至 {logTime(n.expires_at)}</small></div>
+        <div><strong className={n.dismissed?'muted':n.severity==='HIGH'?'red':'yellow'}>{n.dismissed?'已忽略':n.severity==='HIGH'?'高危 · '+highNewsAction:'常规提示'}</strong>　{n.title}
+          <br/><small>{n.source} · 至 {logTime(n.expires_at)}{n.dismissed && ' · 本条不触发停开或平仓'}</small></div>
         {market.external ? <small>由外部情报源管理</small> : <button disabled={loading} onClick={()=>toggleNews(n.id,n.dismissed)}>{n.dismissed?'恢复':'标记误报并忽略'}</button>}
       </div>)}</section>}
     {!m.news_alerts?.length && market.headlines?.map((title,i)=><p key={i}>高危新闻 · {title}</p>)}

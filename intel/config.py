@@ -10,7 +10,7 @@ from typing import Literal
 from urllib.parse import urlsplit
 from uuid import uuid4
 
-from pydantic import AwareDatetime, BaseModel, Field, field_validator
+from pydantic import AwareDatetime, BaseModel, Field, field_validator, model_validator
 
 
 Preset = Literal["conservative", "balanced", "active"]
@@ -92,6 +92,7 @@ class IntelConfig(BaseModel):
         f"{coin}-USDT-SWAP" for coin in "BTC ETH SOL BNB XRP DOGE ADA AVAX".split()
     ])
     ai_fallback_top_k: int = Field(2, ge=0, le=5)
+    news_blackout_enabled: bool = True
     news_blackout_hours: float = Field(6.0, ge=1, le=24)
     news_emergency_exit: bool = False
     dismissed_news_ids: dict[str, float] = Field(default_factory=dict)
@@ -112,6 +113,12 @@ class IntelConfig(BaseModel):
     remote_macro_calendar_url: str = ""
     custom_macro_events: list[MacroEvent] = Field(default_factory=list)
     notifications: Notifications = Field(default_factory=Notifications)
+
+    @model_validator(mode="after")
+    def news_policy(self):
+        if not self.news_blackout_enabled:
+            self.news_emergency_exit = False
+        return self
 
     @field_validator("remote_macro_calendar_url")
     @classmethod

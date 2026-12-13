@@ -19,8 +19,15 @@ function RiskOverview({ context }: { context: AiContext }) {
   const { global_regime: regime, risk_gate: gate, macro_countdown: macro, black_swan_alerts: alerts } = context
   const stable = alerts.stablecoin_status
   const highRiskNews = alerts.news_alerts.filter(news => news.severity === 'HIGH' && !news.dismissed)
+  const newsHalt = highRiskNews.length > 0 && context.news_blackout_enabled !== false
   const halted = !gate.allow_new_entries || regime.light === 'RED' || macro.macro_blackout_active
-    || stable.status === 'DEPEG' || highRiskNews.length > 0
+    || stable.status === 'DEPEG' || newsHalt
+  const headlines = highRiskNews.length > 0 && <ul className="intel-reasons intel-news">
+    {highRiskNews.map(news => <li key={news.id}>
+      <span>{news.source} · {dateTime(news.published_at)}</span>
+      {/^https?:\/\//i.test(news.link) ? <a href={news.link} target="_blank" rel="noreferrer">{news.title}</a> : news.title}
+    </li>)}
+  </ul>
   const next = macro.next_event
   const until = next ? Math.max(0, next.hours_until ?? (timestampMs(next.timestamp) - Date.now()) / 3_600_000) : 0
   return <>
@@ -57,12 +64,10 @@ function RiskOverview({ context }: { context: AiContext }) {
           ? <ul className="intel-reasons">{gate.halt_reasons.map((reason, index) => <li key={index}>{reason}</li>)}</ul>
           : <p>{gate.plain_summary_zh}</p>}
       </div>
-      {highRiskNews.length > 0 && <ul className="intel-reasons intel-news">
-        {highRiskNews.map(news => <li key={news.id}>
-          <span>{news.source} · {dateTime(news.published_at)}</span>
-          {/^https?:\/\//i.test(news.link) ? <a href={news.link} target="_blank" rel="noreferrer">{news.title}</a> : news.title}
-        </li>)}
-      </ul>}
+      {newsHalt && headlines}
+    </div>}
+    {!newsHalt && headlines && <div className="intel-banner intel-tone-yellow">
+      <strong>高危新闻 · 仅提醒</strong>{headlines}
     </div>}
     {context.degraded_sources.length > 0 && <p className="muted intel-sources">暂不可用的数据源 · {context.degraded_sources.join('、')}</p>}
   </>

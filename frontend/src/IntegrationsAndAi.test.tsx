@@ -499,6 +499,24 @@ it('switches attribution windows and dismisses or restores a headline',async()=>
   expect(methods).toEqual(['POST','DELETE'])
 })
 
+it('opens the news settings from the alert and saves notify only without changing push preferences',async()=>{
+  const monitor={models:[],candidates:[],wake:{},setup:{mode:'paper',channels:[]},
+    market:{fresh:true,selection:{},macro:{},stablecoins:{},ranking:[],news_blackout_enabled:false},
+    news_alerts:[{id:'hylo',severity:'HIGH',title:'Solana exploit',source:'RSS',expires_at:new Date().toISOString()}]}
+  const {user,calls,db}=setup({'/account':{...account,risk:{}},'/ai/monitor':monitor,
+    '/v1/intel/config':{news_emergency_exit:true,news_blackout_hours:6,notifications:{notify_on_black_swan:true}}})
+  expect(await screen.findByText('高危 · 仅提醒')).toBeVisible()
+  await user.click(screen.getByText('新闻风控设置'))
+  const policy = await screen.findByRole('combobox',{name:'高危新闻处理'})
+  expect(policy).toHaveValue('exit')
+  await user.selectOptions(policy,'notify')
+  db['/trading-profile']={risk:{},intel:{news_blackout_enabled:false},integrations:db['/integrations']}
+  await user.click(screen.getByText('保存画像与风控限额'))
+  expect(calls[0]).toEqual(['/trading-profile',{limits:{},news_blackout_enabled:false,news_emergency_exit:false}])
+  expect(policy).toHaveValue('notify')
+  expect(screen.getByLabelText('高危新闻')).toBeChecked()
+})
+
 it('fills the trading profile and saves advanced overrides with the selected style',async()=>{
   const {user,db,calls}=setup()
   const limits={max_leverage_major:2,max_risk_pct_equity:.5,max_portfolio_risk_pct:2,min_net_rr:1.5,require_positive_ev:true}

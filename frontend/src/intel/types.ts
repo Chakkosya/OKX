@@ -1,3 +1,5 @@
+import type { NewsSettings } from '../NewsPolicy'
+
 export type Direction = 'LONG' | 'SHORT'
 export type Timestamp = string | number
 export type Light = 'GREEN' | 'YELLOW' | 'RED'
@@ -42,6 +44,8 @@ export interface EtfSummary {
 }
 
 export interface AiContext {
+  news_blackout_enabled?: boolean
+  news_emergency_exit?: boolean
   schema_version: string | number
   timestamp: Timestamp | null
   data_freshness_ok: boolean
@@ -212,7 +216,7 @@ export interface NotificationConfig {
 export type NotificationPatch = Partial<Omit<NotificationConfig, 'has_telegram' | 'has_feishu' | 'has_dingtalk' | 'has_generic'>>
   & Partial<Record<'clear_telegram' | 'clear_feishu' | 'clear_dingtalk' | 'clear_generic', boolean>>
 
-export interface IntelConfig {
+export interface IntelConfig extends NewsSettings {
   preset: Preset | 'custom'
   universe_size: number
   min_listing_days: number

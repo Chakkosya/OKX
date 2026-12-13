@@ -12,6 +12,8 @@ from threading import Event
 import pytest
 
 from backend.integrations.ai_trader import simulation_for
+from backend.integrations.decision_evidence import explain
+from backend.plan_engine import emergency
 from backend.integrations.store import IntegrationStore
 from backend.main import beijing_formatter
 from backend.time_display import beijing_time
@@ -181,6 +183,44 @@ def test_server_log_time_uses_shanghai_for_messages_and_access():
         record = logging.LogRecord("uvicorn", logging.INFO, "", 0, "%s %s %s %s %s" if access else "OK", args, None)
         record.created = datetime.fromisoformat("2026-12-12T23:43:51Z").timestamp()
         assert beijing_formatter(access=access).format(record).startswith("2026/12/13 07:43:51 +08:00")
+
+
+def test_news_policy_refreshes_current_snapshot_and_keeps_other_risk_limits(trader):
+    service = trader.app.state.intel_service
+    now = service.clock()
+    item = dict(id="hylo", source="RSS", published_at=utc_iso(now),
+                title="Hylo offers 10% bounty to recover funds after $9.86M Solana exploit")
+    snapshot = dict(market_timestamp=now, scanned_at=now, core_market_failed=False, regime={"light": "GREEN"},
+                    stablecoin_prices=[1, 1], news=[item], candidates=[dict(symbol=SOL, calibrated_confidence=.9)])
+    service.store.write("latest_snapshot", snapshot)
+    raw = service.ai_context()
+    assert raw["news_blackout_enabled"] and not raw["risk_gate"]["allow_new_entries"] and not emergency(raw)
+    trader.patch("/api/trading-profile", json={"news_emergency_exit": True}).raise_for_status()
+    assert emergency(trader.app.state.trading.raw)
+    saved = trader.patch("/api/trading-profile", json={"news_blackout_enabled": False}).json()["intel"]
+    assert not saved["news_blackout_enabled"] and not saved["news_emergency_exit"]
+    monitor = trader.get("/api/ai/monitor").json()
+    assert not monitor["market"]["news_blackout_enabled"] and monitor["gate"]["allow_new_entries"]
+    assert monitor["news_alerts"][0]["title"] == item["title"]
+    assert "仅提醒" in explain(service.ai_context())["market_diagnosis"]
+    service.store.write("latest_snapshot", dict(snapshot, regime={"light": "RED"}))
+    assert not service.ai_context()["risk_gate"]["allow_new_entries"] and emergency(service.ai_context())
+    service.store.write("latest_snapshot", snapshot)
+    trader.patch("/api/v1/intel/config", json={"news_blackout_enabled": True}).raise_for_status()
+    raw = trader.app.state.trading.raw
+    assert not raw["risk_gate"]["allow_new_entries"] and not emergency(raw)
+
+
+def test_notify_only_keeps_pending_entry_and_stop_protection(trader):
+    t = trader.app.state.trading
+    raw = intel()
+    plan = arm(t, raw)
+    raw.update(news_blackout_enabled=False, news_emergency_exit=True)
+    raw["black_swan_alerts"]["news_alerts"] = [dict(severity="HIGH")]
+    assert quote(trader, SOL, 100) and t.exchange.stops
+    assert quote(trader, SOL, 101)
+    assert not quote(trader, SOL, plan["stop"])
+    assert t.trades[0]["exit_reason"] == "hard_stop_loss"
 
 
 def test_news_does_not_force_exit_and_lesson_fallback(trader):

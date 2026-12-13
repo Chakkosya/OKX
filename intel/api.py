@@ -61,14 +61,18 @@ async def backtest(params: BacktestParams | None = None, service: IntelService =
         raise HTTPException(422, str(error)) from None
 
 
-@router.post("/intel/news/{alert_id:path}/dismiss")
-@router.delete("/intel/news/{alert_id:path}/dismiss")
-async def dismiss_news(alert_id: str, request: Request, service: IntelService = Depends(service_for)):
-    gate = await service.dismiss_news(alert_id, request.method == "POST")
+async def refresh_local_gate(request: Request):
     trading = getattr(request.app.state, "trading", None)
     if trading and not trading.settings.ai_context_url:
         trading.raw = await trading.context()
         trading.changed()
+
+
+@router.post("/intel/news/{alert_id:path}/dismiss")
+@router.delete("/intel/news/{alert_id:path}/dismiss")
+async def dismiss_news(alert_id: str, request: Request, service: IntelService = Depends(service_for)):
+    gate = await service.dismiss_news(alert_id, request.method == "POST")
+    await refresh_local_gate(request)
     return gate
 
 
@@ -78,12 +82,15 @@ async def config(service: IntelService = Depends(service_for)):
 
 
 @router.patch("/intel/config")
-async def patch_config(updates: dict, service: IntelService = Depends(service_for)):
+async def patch_config(updates: dict, request: Request, service: IntelService = Depends(service_for)):
     try:
-        return await service.update_config(updates)
+        result = await service.update_config(updates)
     except ValidationError as error:
         fields = ", ".join(".".join(map(str, item["loc"])) for item in error.errors())
         raise HTTPException(422, f"配置字段无效：{fields}") from None
+    if updates.keys() & {"news_blackout_enabled", "news_blackout_hours", "news_emergency_exit"}:
+        await refresh_local_gate(request)
+    return result
 
 
 @router.post("/intel/config/preset/{preset}")

@@ -45,7 +45,9 @@ def explain(snapshot):
         reasons.append(f"稳定币偏离触发停开，USDT {stable.get('usdt_price')}，USDC {stable.get('usdc_price')}")
     news = [r for r in alerts.get("news_alerts", []) if r.get("severity") == "HIGH" and not r.get("dismissed")]
     if news:
-        reasons.append(f"新闻静默窗口内命中 {len(news)} 条高危新闻规则，暂停开仓")
+        action = ("仅提醒，不触发停开或平仓" if not snapshot.get("news_blackout_enabled", True) else
+                  "暂停开仓并退出持仓" if snapshot.get("news_emergency_exit") else "暂停开仓")
+        reasons.append(f"有效期内有 {len(news)} 条高危新闻，{action}")
     fallback = [r for r in snapshot.get("top_candidates", []) if r.get("fallback_candidate")]
     comparison = {}
     for row in ranked[:5]:

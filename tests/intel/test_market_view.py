@@ -84,6 +84,18 @@ def test_fallback_never_opens_a_closed_gate(cause):
         assert not gate["allow_new_entries"] and not picks
 
 
+def test_notify_only_keeps_headlines_and_does_not_halt_replay(intel_service, exchange_feed):
+    exchange_feed[1]["news"] = True
+    asyncio.run(intel_service.update_config({"news_blackout_enabled": False, "news_emergency_exit": True}))
+    context = asyncio.run(intel_service.refresh())["ai_context"]
+    assert not context["news_blackout_enabled"] and not context["news_emergency_exit"]
+    assert any(item["severity"] == "HIGH" for item in context["black_swan_alerts"]["news_alerts"])
+    assert context["risk_gate"]["allow_new_entries"] and context["top_candidates"]
+    assert any("仅提醒" in text for text in context["risk_gate"]["caution_reasons"])
+    frame = intel_service.store.read("market_history")["frames"][-1]
+    assert not frame["halted"] and not frame["emergency_exit"]
+
+
 def test_market_view_and_majors_scan(intel_service):
     asyncio.run(intel_service.update_config(dict(majors_only=True, major_symbols=[ETH, SOL],
                                                 min_confidence_threshold=1)))

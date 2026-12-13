@@ -11,7 +11,7 @@ from intel.data_pipeline import FOUR_HOURS, DataPipeline, Market, data_freshness
 from intel.models import btc_regime, extract_factors, fit_calibrator, historical_examples, select_candidates
 from intel.notifications import send_notifications
 from intel.paper_tracker import record_scan, settle_records, tracker_view
-from intel.risk_guards import apply_risk_gate, check_stablecoins, describe_news, fetch_macro_events, fetch_news, macro_countdown, news_severity, stablecoin_status
+from intel.risk_guards import apply_risk_gate, check_stablecoins, describe_news, fetch_macro_events, fetch_news, macro_countdown, news_blocks_entries, news_severity, stablecoin_status
 from intel.universe import BTC, DAY
 from intel.technical import market_macro_view, snapshot as technical_snapshot
 
@@ -89,7 +89,8 @@ class IntelService:
             "selection": dict(threshold=config.min_confidence_threshold,
                               freshness_limit=config.data_freshness_max_age_seconds,
                               core_gaps=snapshot.get("core_gaps", []), calibration=snapshot.get("model_meta", {})),
-            "market_news": market_news, "universe": universe, "technical": technical, "news_emergency_exit": config.news_emergency_exit,
+            "market_news": market_news, "universe": universe, "technical": technical,
+            "news_blackout_enabled": config.news_blackout_enabled, "news_emergency_exit": config.news_emergency_exit,
             "market_macro_view": market_macro_view(technical, regime.get("fear_greed_index"), snapshot.get("btc_7d_pct")),
             "min_avg_daily_volume_musd": config.min_avg_daily_volume_musd,
             "global_regime": regime,
@@ -413,14 +414,14 @@ class IntelService:
         emergency_exit = (context["global_regime"]["light"] == "RED"
                           or context["macro_countdown"]["macro_blackout_active"]
                           or alerts["stablecoin_status"]["status"] == "DEPEG")
-        high_news = any(row["severity"] == "HIGH" and not row.get("dismissed") for row in alerts["news_alerts"])
+        news_halt = news_blocks_entries(context)
         archive_prices = {symbol: price for symbol, price in market.prices.items()
                           if symbol in historical_symbols or symbol in factors or symbol == BTC}
         frame = {
             "timestamp": as_of, "regime": context["global_regime"]["state"], "prices": archive_prices, "universe": market.universe, "factors": factors,
             "intraday": market.intraday,
-            "halted": emergency_exit or high_news,
-            "emergency_exit": emergency_exit or (config.news_emergency_exit and high_news),
+            "halted": emergency_exit or news_halt,
+            "emergency_exit": emergency_exit or (config.news_emergency_exit and news_halt),
             "exposure_multiplier": 0.5 if (context["global_regime"]["light"] == "YELLOW"
                 or alerts["stablecoin_status"]["status"] == "WARN") else 1.0,
             "selection_config": config.model_dump(include={"max_candidates", "min_confidence_threshold",
