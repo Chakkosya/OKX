@@ -6,7 +6,7 @@ import { CustodyMonitor } from './CustodyMonitor'
 import { AiAssistantPanel, DecisionLog } from './AiAssistantPanel'
 import { payload, type Api } from './api'
 import { IntegrationsPanel } from './IntegrationsPanel'
-import { coin, direction, modes, number, percent, tone, type Account, type Decision, type Monitor, type Journal, type Plan } from './types'
+import { coin, contractQuantity, direction, modes, number, percent, tone, type Account, type Decision, type Monitor, type Journal, type Plan } from './types'
 
 function Curve({ journal }: {journal: Journal}) {
   const points = journal.curve
@@ -188,12 +188,14 @@ export function Dashboard({ api, logout }: { api: Api; logout: () => Promise<voi
                 <button disabled={busy}>应用</button></form></details>}
           </div>
           <div className="holdings">{account?.positions.map(p => <article className="inset" key={p.instrument}>
-            <div className="section-head"><h3>{coin(p.instrument)}　<span className={p.side === 'long' ? 'green' : 'red'}>{direction(p.side)} {p.leverage}×</span> <small>{p.contracts} 张</small></h3>
+            <div className="section-head"><h3>{coin(p.instrument)}　<span className={p.side === 'long' ? 'green' : 'red'}>{direction(p.side)} {p.leverage}×</span> <small>{contractQuantity(p.instrument, p.contracts, p.base_size)}</small></h3>
               {p.breakeven_protected && <span className="mode">已保本保护</span>}
               <button disabled={busy || stopping} onClick={() => act('/control/breakeven', { instrument:p.instrument })}>移至保本</button><Hint term="保本止损"/>
               <button className="exit-one" disabled={busy || stopping || monitor?.exits?.includes(p.instrument)} onClick={() => act('/control/exit/'+p.instrument)}>
                 {monitor?.exits?.includes(p.instrument) ? '退出确认中' : '单币退出'}</button></div>
-            <div className="metrics">{[['开仓均价', p.entry_price], ['标记价',p.mark_price], ['浮盈亏',p.unrealized_pnl_usdt],
+            <div className="metrics">
+              <div><small>已占用保证金</small><strong>{number(p.margin_usdt, 4)} USDT</strong></div>
+              {[['开仓均价', p.entry_price], ['标记价',p.mark_price], ['浮盈亏',p.unrealized_pnl_usdt],
               ['生效止损',p.effective_stop_loss], ['预估强平',p.liquidation_price]].map(([k,v]) =>
               <div key={k}><small>{k}</small><strong className={k === '浮盈亏' ? tone(v) : ''}>{number(v, 10)}</strong></div>)}</div>
           </article>)}</div>

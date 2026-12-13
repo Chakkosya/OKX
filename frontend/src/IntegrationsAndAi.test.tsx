@@ -94,6 +94,48 @@ it('shows the comparison, votes, budget, stress test, replay and approval',async
   expect(calls).toContainEqual(['/ai/proposals/p1/execute',{}])
 })
 
+it('shows the estimated margin, equity share and coin amount before opening the plan budget', async () => {
+  const algo = {...budget,instrument:'ALGO-USDT-SWAP',leverage:1,direction:'short',contracts:'2',base_size:'20',
+    margin_usdt:'1.951',notional_usdt:'1.951',max_loss_usdt:'0.07'}
+  const {user} = setup({
+    '/account':{...account,net_equity_usdt:'40'},
+    '/ai/plans':[{...algo,plan_id:'p1',status:'ARMED',strategy_type:'trend_pullback',budget_preview:algo,
+      legs:[{price:'0.09755',contracts:'2',base_size:'20',state:'waiting'}],entry_cancel_rules:{},post_entry_triggers:{}}],
+  })
+  const estimate = await screen.findByText('预计投入')
+  expect(estimate).toBeVisible()
+  expect(estimate).toHaveTextContent('预计投入 1.951 USDT')
+  expect(screen.getByText('占账户净值 4.88%')).toBeVisible()
+  expect(screen.getByText(/限价 0.09755 → 2 张 = 20 ALGO/)).toBeVisible()
+  await user.click(screen.getByText('查看预算'))
+  expect(screen.getByText('预计止损亏损').parentElement).toHaveTextContent('0.07 USDT')
+})
+
+it('excludes a cancelled entry from the estimate and skips the share when equity is zero', async () => {
+  setup({
+    '/account':{...account,net_equity_usdt:'0'},
+    '/ai/plans':[{...budget,plan_id:'p1',status:'ARMED',budget_preview:budget,entry_cancel_rules:{},post_entry_triggers:{},
+      legs:[{price:'100',contracts:'4',base_size:'4',state:'cancelled'},{price:'100',contracts:'6',base_size:'6',state:'waiting'}]}],
+  })
+  expect(await screen.findByText('预计投入')).toHaveTextContent('预计投入 300 USDT')
+  expect(screen.queryByText(/占账户净值/)).toBeNull()
+})
+
+it('separates used margin, pending entry margin and full position value at 2×', async () => {
+  const full = {...budget,base_size:'10',notional_usdt:'1000'}
+  setup({
+    '/account':{...account,positions:[{...budget,side:'long',contracts:'4',base_size:'4',margin_usdt:'200'}]},
+    '/ai/plans':[{...full,plan_id:'p1',status:'ACTIVE',budget_preview:full,entry_cancel_rules:{},post_entry_triggers:{},
+      legs:[{price:'100',contracts:'4',base_size:'4',state:'filled'},{price:'100',contracts:'6',base_size:'6',state:'waiting'}]}],
+  })
+  const position = await screen.findByText('当前持仓 4 张 = 4 SOL')
+  expect(position.parentElement).toHaveTextContent('已占用保证金 200 USDT')
+  expect(screen.getByText(/本档预计投入 300 USDT/)).toBeVisible()
+  expect(screen.queryByText('预计投入')).toBeNull()
+  expect(screen.getByText('预算保证金').parentElement).toHaveTextContent('500 USDT')
+  expect(screen.getByText('仓位价值').parentElement).toHaveTextContent('1,000 USDT')
+})
+
 it('tests unsaved credentials, saves voters and requires explicit live consent',async () => {
   const {user,calls} = setup()
   await user.click(screen.getByText('接入与风控设置'))

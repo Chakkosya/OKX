@@ -4,7 +4,7 @@ import { Attribution } from './CustodyMonitor'
 import { Hint, LessonCard, Strategy } from './TradingGuide'
 import { Fragment, useEffect, useState } from 'react'
 import { payload, type Api } from './api'
-import { outcomes, translateStrategy, coin, direction, number, percent, tone, type Account, type Decision, type Journal, type Monitor, type Plan } from './types'
+import { outcomes, translateStrategy, coin, contractQuantity, direction, number, percent, tone, type Account, type Decision, type Journal, type Monitor, type Plan } from './types'
 
 const phases: Record<string,string> = {
   PENDING_APPROVAL: '待审批', ARMED: '监控中', ACTIVE: '已触发', PARTIAL_TP: '已分批止盈',
@@ -16,12 +16,13 @@ const toolNames: Record<string,string> = { compare_candidates:'全市场对比',
   replay_similar_regime:'同类行情回放', optimize_risk_grid:'风险参数优化' }
 const engine = (value: string) => value === 'modal' ? 'Modal' : '本地降级'
 
-function Budget({ data: b }: {data: Plan['budget_preview']}) {
-  return <div className="inset"><h3>买前预算 · {coin(b.instrument)} {direction(b.direction)} {b.leverage}×</h3>
+function Budget({ data: b, estimate = true }: {data: Plan['budget_preview']; estimate?: boolean}) {
+  return <div className="inset"><h3>{estimate ? '买前预算' : '剧本预算'} · {coin(b.instrument)} {direction(b.direction)} {b.leverage}×</h3>
     <div className="metrics">
-      <div><small>张数</small><strong>{b.contracts}</strong></div>
-      <div><small>保证金</small><strong>{number(b.margin_usdt)}</strong></div>
-      <div><small>最大亏损</small><strong>{number(b.max_loss_usdt)}</strong></div>
+      <div><small>{estimate ? '预计投入（保证金）' : '预算保证金'}</small><strong>{number(b.margin_usdt, 4)} USDT</strong></div>
+      {b.notional_usdt && <div><small>仓位价值</small><strong>{number(b.notional_usdt, 4)} USDT</strong></div>}
+      <div><small>合约数量</small><strong>{contractQuantity(b.instrument, b.contracts, b.base_size)}</strong></div>
+      <div><small>预计止损亏损</small><strong>{number(b.max_loss_usdt, 4)} USDT</strong></div>
       <div><small>净盈亏比<Hint term="盈亏比"/></small><strong>{number(b.net_rr)}</strong></div>
       <div><small>预估强平</small><strong>{number(b.liquidation_price, 10)}</strong></div>
     </div>{b.single_exit_fallback && <p className="yellow">{b.single_exit_reason}</p>}</div>
@@ -195,10 +196,42 @@ export function DecisionLog({api,revision}:{api:Api;revision:string}) {
   </section>
 }
 
+function entryMargin(leg: Plan['legs'][number], leverage: number) {
+  return Number(leg.price) * Number(leg.base_size) / leverage
+}
+
+function PlanDetails({ plan: p, account }: {plan: Plan; account?: Account}) {
+  const opened = p.status === 'ACTIVE' || p.status === 'PARTIAL_TP'
+  const position = opened ? account?.positions.find(pos => pos.instrument === p.instrument && pos.side === p.direction) : undefined
+  const waiting = p.legs.filter(leg => leg.state === 'waiting')
+  const allPending = !opened && waiting.length === p.legs.length
+  let margin: string | number | undefined = position?.margin_usdt
+  if (allPending) margin = p.budget_preview.margin_usdt
+  else if (!opened && waiting.length && waiting.every(leg => leg.base_size)) {
+    margin = waiting.reduce((sum, leg) => sum + entryMargin(leg, p.leverage), 0)
+  }
+  const equity = Number(account?.net_equity_usdt)
+  return <>
+    {margin != null && <div className="plan-funds">
+      <span>{opened ? '已占用保证金' : '预计投入'} <strong>{number(margin, 4)} USDT</strong></span>
+      {equity > 0 && <small>占账户净值 {percent(Number(margin) / equity)}</small>}
+      <small>{position ? '当前持仓 ' + contractQuantity(p.instrument, position.contracts, position.base_size)
+        : '按限价估算所需保证金，手续费另计'}</small>
+    </div>}
+    <Rules plan={p}/>
+    <details><summary>查看预算</summary><Budget data={p.budget_preview} estimate={allPending}/></details>
+  </>
+}
+
 function Rules({ plan: p }: {plan: Plan}) {
   const r = p.post_entry_triggers
   return <ul className="rules">
-    {p.legs.map((e,i) => <li key={i}>{e.trigger_price ? '确认 '+e.trigger_price+' 后' : ''}限价 {e.price} → {e.contracts} 张 {e.filled_contracts && "（成交 "+ e.filled_contracts+"）"} · {e.state === 'waiting' ? '监控中' : e.state === 'filled' ? '已触发' : '已撤销'}</li>)}
+    {p.legs.map((e,i) => <li key={i}>
+      {e.trigger_price ? '确认 '+e.trigger_price+' 后' : ''}限价 {e.price} → {contractQuantity(p.instrument, e.contracts, e.base_size)}
+      {e.filled_contracts && '（成交 '+e.filled_contracts+' 张）'} · {e.state === 'waiting' ? '监控中' : e.state === 'filled' ? '已触发' : '已撤销'}
+      {p.legs.length > 1 && e.state === 'waiting' && e.base_size &&
+        ' · 本档预计投入 '+number(entryMargin(e, p.leverage), 4)+' USDT'}
+    </li>)}
     <li>触及 {p.entry_cancel_rules.runaway_price} 或至 {logTime(p.expires)} → 取消剩余入场</li>
     <li>止损 {number(p.stop,10)} → 全平 {p.breakeven_protected && <b className="green">已移保本</b>}</li>
     {p.budget_preview.single_exit_fallback ? <li>跳过第一档分批止盈，保持整笔仓位</li> : <li>TP1 {r.take_profit_partial} → 平 {percent(Number(r.partial_fraction))}{r.move_sl_to_breakeven && '，移至扣费保本'} {p.status === 'PARTIAL_TP' && '· 已触发'}</li>}
@@ -246,8 +279,8 @@ export function AiAssistantPanel({api,account,latest,monitor,plans,journal,refre
     <div className="holdings">{active.map(p => <article className="inset" key={p.plan_id}>
       <div className="section-head"><strong>{coin(p.instrument)} · {direction(p.direction)} {p.leverage}×</strong>
         <span className="mode">{phases[p.status]}</span></div>
-      <small><Strategy id={p.strategy_type}/>{p.external_resize && ' · 外部调仓，已重算风险'}</small><Rules plan={p}/>
-      <details><summary>查看预算</summary><Budget data={p.budget_preview}/></details>
+      <small><Strategy id={p.strategy_type}/>{p.external_resize && ' · 外部调仓，已重算风险'}</small>
+      <PlanDetails plan={p} account={account}/>
       <div className="mode-group">
         {p.status === 'PENDING_APPROVAL' && <button disabled={disabled || busy} className="primary" onClick={() => run('/ai/proposals/'+p.plan_id+'/execute')}>批准剧本</button>}
         {['PENDING_APPROVAL','ARMED'].includes(p.status) && <button disabled={busy} onClick={() => run('/ai/plans/'+p.plan_id+'/cancel')}>撤销剧本</button>}

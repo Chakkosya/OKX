@@ -28,6 +28,8 @@ interface Position {
   side: 'long' | 'short'
   leverage: number
   contracts: string
+  base_size: string
+  margin_usdt: string
   entry_price: string
   mark_price: string
   unrealized_pnl_usdt: string
@@ -190,6 +192,7 @@ export interface AgyStatusView {
 interface Budget {
   single_exit_fallback?:boolean; single_exit_reason?:string
   instrument: string; leverage: number; direction: string; contracts: string; margin_usdt: string
+  base_size?: string; notional_usdt?: string
   max_loss_usdt: string; net_rr: string; liquidation_price: string
 }
 
@@ -240,7 +243,7 @@ export interface Plan {
   tp1_target?:string; tp1_filled?:string; cancel_reason?:string; external_resize?:boolean
   status: string; stop: string; breakeven_protected: boolean; expires: number; budget_preview: Budget
   entry_cancel_rules: { runaway_price: string }
-  legs: {type: string; price: string; contracts: string; filled_contracts?:string; state: string; trigger_price?: string}[]
+  legs: {type: string; price: string; contracts: string; base_size?: string; filled_contracts?:string; state: string; trigger_price?: string}[]
   post_entry_triggers: { take_profit_partial: string; partial_fraction: string; move_sl_to_breakeven: boolean
     take_profit_final: string; time_stop: number; trailing_pct?: string; trailing_atr_mult?: string }
 }
@@ -250,6 +253,8 @@ export const number = (value: string | number | undefined | null, digits = 2) =>
 export const percent = (value: number | null | undefined) => value == null ? '—' : number(value * 100) + '%'
 export const tone = (value?: string | null) => !Number(value) ? '' : Number(value) > 0 ? 'green' : 'red'
 export const coin = (symbol: string) => symbol.split('-')[0]
+export const contractQuantity = (instrument: string, contracts: string, baseSize?: string) =>
+  contracts + ' 张' + (baseSize ? ' = ' + number(baseSize, 12) + ' ' + coin(instrument) : '')
 export const direction = (side: string) => side === 'long' ? '多' : '空'
 
 export const strategies: Record<string,[string,string]> = {
